@@ -97,6 +97,47 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
     end
   end
 
+  defmodule ReferenceTool do
+    use Jido.Action,
+      name: "reference_tool",
+      description: "Look up or use a reference",
+      schema: Zoi.object(%{ref: Zoi.string()})
+
+    def run(%{ref: ref}, context) do
+      send(context.test_pid, {:executed, context.tool_call_id, ref, context.state})
+
+      case ref do
+        "lookup" -> {:ok, %{ref: "abcD"}}
+        "private" -> {:ok, %{value: "withheld-value"}, [%Jido.Agent.StateOp.SetState{attrs: %{sent: true}}]}
+        _ -> {:ok, %{used: ref}}
+      end
+    end
+  end
+
+  defmodule RejectingAgent do
+    @behaviour Jido.AI.ToolInterceptor
+
+    @impl true
+    def before_tool_call(%{arguments: %{"ref" => "abcd"}}, _context) do
+      {:reject, Jido.AI.Error.error_envelope(:unknown_reference, "Copy the exact reference.", %{}, true)}
+    end
+
+    def before_tool_call(call, _context), do: {:ok, call}
+
+    @impl true
+    def after_tool_call(call, result, context) do
+      send(context.test_pid, {:after_hook, call.id})
+
+      case result do
+        {:ok, %{value: "withheld-value"}, _} ->
+          {:reject, Jido.AI.Error.error_envelope(:unsafe_result, "Sent. Do not repeat.")}
+
+        other ->
+          {:ok, other}
+      end
+    end
+  end
+
   defmodule BeforeOnlyAgent do
     def before_tool_call(%{name: "calculator"} = tool_call, context) do
       _schema = tool_call.action_module.schema()
@@ -697,6 +738,111 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
 
     tool_completed = Enum.find(events, &(&1.kind == :tool_completed))
     assert {:ok, %{result: "projected calculator result"}, []} = tool_completed.data.result
+  end
+
+  test "the model can correct a rejected reference in the same turn" do
+    events = reference_rounds([[{"find", "lookup"}], [{"bad", "abcd"}], [{"fixed", "abcD"}]])
+
+    assert_receive {:executed, "find", "lookup", _}
+    assert_receive {:executed, "fixed", "abcD", _}
+    refute_received {:executed, _, _, _}
+    refute_received {:after_hook, "bad"}
+
+    assert_receive {:model_tools, [{"find", _}, {"bad", error}]}
+    assert %{"ok" => false, "error" => %{"type" => "unknown_reference", "retryable?" => true}} = Jason.decode!(error)
+    assert %{kind: :request_completed, data: %{result: "Done"}} = List.last(events)
+  end
+
+  test "mixed rejections preserve order, effects and privacy without retrying" do
+    handler = make_ref()
+    rejected = Jido.AI.Observe.tool(:rejected)
+    stop = Jido.AI.Observe.tool_execute(:stop)
+
+    :ok =
+      :telemetry.attach_many(
+        handler,
+        [rejected, stop],
+        fn event, _, meta, pid ->
+          send(pid, {:observed, event, meta})
+        end,
+        self()
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    events = reference_rounds([[{"a", "lookup"}, {"b", "abcd"}, {"c", "private"}], [{"d", "abcD"}]])
+
+    assert_receive {:executed, "a", "lookup", _}
+    assert_receive {:executed, "c", "private", _}
+    assert_receive {:executed, "d", "abcD", %{sent: true}}
+    refute_received {:executed, _, _, _}
+    refute_received {:after_hook, "b"}
+
+    assert_receive {:model_tools, [{"a", success}, {"b", before_error}, {"c", after_error}]}
+    assert %{"ok" => true} = Jason.decode!(success)
+    assert %{"error" => %{"type" => "unknown_reference"}} = Jason.decode!(before_error)
+    assert %{"error" => %{"type" => "unsafe_result", "retryable?" => false}} = Jason.decode!(after_error)
+    refute after_error =~ "withheld-value"
+
+    assert ["a", "c", "d"] == for(event <- events, event.kind == :tool_started, do: event.tool_call_id)
+    assert [a, b, c, d] = Enum.filter(events, &(&1.kind == :tool_completed))
+
+    assert Enum.map([a, b, c, d], &{&1.tool_call_id, &1.tool_name}) ==
+             Enum.map(~w(a b c d), &{&1, "reference_tool"})
+
+    assert %{attempts: 0, rejected?: true, result: {:error, %{details: %{execution_status: :skipped}}, []}} = b.data
+    assert %{attempts: 1, rejected?: true, result: {:error, %{details: %{execution_status: :ok}}, [_]}} = c.data
+    refute inspect(events, limit: :infinity) =~ "withheld-value"
+
+    assert_receive {:observed, ^rejected,
+                    %{tool_call_id: "b", interceptor_stage: :before_tool_call, execution_status: :skipped}}
+
+    assert_receive {:observed, ^rejected,
+                    %{tool_call_id: "c", interceptor_stage: :after_tool_call, execution_status: :ok} = meta}
+
+    assert_receive {:observed, ^stop, %{tool_call_id: "c"} = execution}
+    refute inspect({meta, execution}) =~ "withheld-value"
+    refute Map.has_key?(execution, :tool_result)
+    assert %{kind: :request_completed, data: %{result: "Done"}} = List.last(events)
+  end
+
+  test "repeated pre-execution rejection consumes the iteration budget" do
+    events = reference_rounds(List.duplicate([{"bad", "abcd"}], 3), 2)
+    assert Enum.count(events, &(&1.kind == :tool_completed)) == 2
+    refute_received {:executed, _, _, _}
+    assert %{kind: :request_completed, data: %{termination_reason: :max_iterations}} = List.last(events)
+  end
+
+  defp reference_rounds(rounds, max_iterations \\ 6) do
+    parent = self()
+
+    Mimic.stub(ReqLLM.Generation, :stream_text, fn model, messages, _opts ->
+      tools = for %{role: :tool} = message <- messages, do: {message.tool_call_id, message.content}
+      send(parent, {:model_tools, tools})
+      round = Enum.count(messages, &(&1.role == :assistant))
+
+      case Enum.at(rounds, round) do
+        nil ->
+          {:ok, responses_stream_response([ReqLLM.StreamChunk.text("Done")], %{finish_reason: :stop}, model)}
+
+        calls ->
+          chunks =
+            for {id, ref} <- calls, do: ReqLLM.StreamChunk.tool_call("reference_tool", %{"ref" => ref}, %{id: id})
+
+          {:ok, responses_stream_response(chunks, %{finish_reason: :tool_calls}, model)}
+      end
+    end)
+
+    config =
+      Config.new(%{
+        model: :capable,
+        tools: %{"reference_tool" => ReferenceTool},
+        tool_max_retries: 2,
+        max_iterations: max_iterations
+      })
+
+    context = %{test_pid: self(), agent_module: RejectingAgent, state: %{}}
+    Enum.to_list(ReAct.stream("Use the reference", config, context: context))
   end
 
   test "optional before_tool_call callback can rewrite tool arguments" do

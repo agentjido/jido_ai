@@ -1772,7 +1772,12 @@ defmodule Jido.AI.Reasoning.ReAct.Strategy do
             metadata: runtime_signal_metadata(request_id, run_id, iteration, :tool_execute)
           })
 
-        emit_runtime_telemetry(state, :tool_completed, request_id, run_id, iteration, llm_call_id, event, data)
+        # The interceptor already emitted :rejected. A withheld result does
+        # not mean that the action failed.
+        unless event_field(data, :rejected?, false) do
+          emit_runtime_telemetry(state, :tool_completed, request_id, run_id, iteration, llm_call_id, event, data)
+        end
+
         {updated, [signal]}
 
       :request_completed ->

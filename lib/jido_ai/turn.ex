@@ -749,6 +749,18 @@ defmodule Jido.AI.Turn do
     duration_native = System.monotonic_time() - start_time
     tool_call_id = context[:tool_call_id] || context[:call_id]
 
+    # This event precedes result projection. Even the summary can reveal
+    # private keys or error messages if the after hook withholds the output.
+    interceptor = context[:tool_interceptor]
+
+    result =
+      if is_atom(interceptor) and function_exported?(interceptor, :after_tool_call, 3) do
+        {status, _, effects} = result
+        {status, nil, effects}
+      else
+        result
+      end
+
     metadata =
       %{
         tool_name: tool_name,

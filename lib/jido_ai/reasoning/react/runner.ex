@@ -836,7 +836,9 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
     tool_config = %{config | tools: effective_tools}
     agent_module = Map.get(context, :agent_module)
 
-    with {:ok, pending} <- prepare_tool_calls(tool_calls, agent_module, context, effective_tools) do
+    with {:ok, prepared} <- prepare_tool_calls(tool_calls, agent_module, context, effective_tools) do
+      pending = Enum.reject(prepared, &(&1.status == :rejected))
+
       case preflight_tool_calls(pending, context) do
         :ok ->
           state = State.put_pending_tools(state, pending)
@@ -878,14 +880,13 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
           state = State.adopt_seq(state, heartbeat_last_seq)
 
           transformed_results =
-            Enum.reduce_while(results, {:ok, state, state.context, []}, fn
+            prepared
+            |> ordered_tool_results(results)
+            |> Enum.reduce_while({:ok, state, state.context, []}, fn
               {pending_call, result, attempts, duration_ms}, {:ok, acc, context_acc, result_acc} ->
-                tool_call = tool_call_from_pending(pending_call)
-
-                case maybe_after_tool_call(agent_module, tool_call, result, context) do
-                  {:ok, transformed_result} ->
-                    completed = PendingToolCall.complete(pending_call, transformed_result, attempts, duration_ms)
-                    refs = durable_tool_result_refs(completed.name, transformed_result, tool_config.tools)
+                case maybe_after_tool_call(agent_module, pending_call, result, context) do
+                  {outcome, transformed_result} when outcome in [:ok, :reject] ->
+                    refs = durable_tool_result_refs(pending_call.name, transformed_result, tool_config.tools)
                     content = Turn.format_tool_result_content(transformed_result)
 
                     {acc, _} =
@@ -895,19 +896,20 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
                         ref,
                         :tool_completed,
                         %{
-                          tool_call_id: completed.id,
-                          tool_name: completed.name,
+                          tool_call_id: pending_call.id,
+                          tool_name: pending_call.name,
                           result: transformed_result,
+                          rejected?: outcome == :reject,
                           attempts: attempts,
                           duration_ms: duration_ms,
                           refs: refs
                         },
-                        tool_call_id: completed.id,
-                        tool_name: completed.name
+                        tool_call_id: pending_call.id,
+                        tool_name: pending_call.name
                       )
 
                     context_acc =
-                      AIContext.append_tool_result(context_acc, completed.id, completed.name, content,
+                      AIContext.append_tool_result(context_acc, pending_call.id, pending_call.name, content,
                         refs: normalize_optional_refs(refs)
                       )
 
@@ -962,9 +964,18 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
           }
 
           case ToolInterceptor.before_tool_call(agent_module, resolved_call, context) do
-            {:ok, transformed_call} -> {:cont, {:ok, [PendingToolCall.from_tool_call(transformed_call) | acc]}}
-            {:error, reason} -> {:halt, {:error, reason}}
-            {:interrupt, interrupt} -> {:halt, {:interrupt, interrupt}}
+            {:ok, transformed_call} ->
+              {:cont, {:ok, [PendingToolCall.from_tool_call(transformed_call) | acc]}}
+
+            {:reject, error} ->
+              rejected = %{pending_call | status: :rejected, result: {:error, error, []}}
+              {:cont, {:ok, [rejected | acc]}}
+
+            {:error, reason} ->
+              {:halt, {:error, reason}}
+
+            {:interrupt, interrupt} ->
+              {:halt, {:interrupt, interrupt}}
           end
 
         false ->
@@ -977,9 +988,25 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
     end
   end
 
-  defp maybe_after_tool_call(agent_module, %{action_module: action_module} = tool_call, result, context)
+  # The task stream is ordered. Reinsert skipped calls by position, without
+  # dispatching a task or inventing an execution attempt for them.
+  defp ordered_tool_results(prepared, results) when length(prepared) == length(results), do: results
+
+  defp ordered_tool_results(prepared, results) do
+    {ordered, []} =
+      Enum.map_reduce(prepared, results, fn
+        %{status: :rejected} = call, rest -> {{call, call.result, 0, 0}, rest}
+        _call, [result | rest] -> {result, rest}
+      end)
+
+    ordered
+  end
+
+  defp maybe_after_tool_call(_agent_module, %{status: :rejected}, result, _context), do: {:reject, result}
+
+  defp maybe_after_tool_call(agent_module, %{action_module: action_module} = pending_call, result, context)
        when is_atom(action_module) and not is_nil(action_module) do
-    ToolInterceptor.after_tool_call(agent_module, tool_call, result, context)
+    ToolInterceptor.after_tool_call(agent_module, tool_call_from_pending(pending_call), result, context)
   end
 
   defp maybe_after_tool_call(_agent_module, _tool_call, result, _context), do: {:ok, Effects.normalize_result(result)}
@@ -1200,7 +1227,12 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
   defp do_execute_tool_with_retries(%PendingToolCall{} = pending_call, module, %Config{} = config, context, attempt) do
     start_ms = System.monotonic_time(:millisecond)
     timeout_ms = normalize_timeout(config.tool_exec[:timeout_ms])
-    telemetry_metadata = %{call_id: pending_call.id, tool_call_id: pending_call.id}
+
+    telemetry_metadata = %{
+      call_id: pending_call.id,
+      tool_call_id: pending_call.id,
+      tool_interceptor: context[:agent_module]
+    }
 
     result =
       safe_execute_module(module, pending_call.arguments, context,

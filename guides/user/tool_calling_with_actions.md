@@ -197,28 +197,66 @@ defmodule MyApp.SupportAgent do
 
   @impl Jido.AI.ToolInterceptor
   def before_tool_call(%{arguments: arguments} = tool_call, context) do
-    resolved_arguments = MyApp.ToolAliases.resolve(arguments, context)
-    {:ok, %{tool_call | arguments: resolved_arguments}}
+    case MyApp.ToolAliases.resolve(arguments, context) do
+      {:ok, resolved} ->
+        {:ok, %{tool_call | arguments: resolved}}
+
+      {:error, :unknown_reference} ->
+        {:reject, Jido.AI.Error.error_envelope(:unknown_reference, "Copy the exact ticket reference.", %{}, true)}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
   end
 
   @impl Jido.AI.ToolInterceptor
   def after_tool_call(_tool_call, {:ok, result, effects}, context) do
-    projected_result = MyApp.ToolAliases.project(result, context)
-    {:ok, {:ok, projected_result, effects}}
+    case MyApp.ToolAliases.project(result, context) do
+      {:ok, projected} ->
+        {:ok, {:ok, projected, effects}}
+
+      {:error, :unsafe_result} ->
+        {:reject, Jido.AI.Error.error_envelope(:unsafe_result, "The action completed. Do not repeat it.")}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
   end
 
   def after_tool_call(_tool_call, result, _context), do: {:ok, result}
 end
 ```
 
-The callback contract is:
+### Reject One Tool Call
 
-- `before_tool_call/2` runs once before argument validation and retries.
-- It can change `arguments`, but it cannot change the call ID, tool name, or action module.
-- `after_tool_call/3` runs once after the final attempt.
-- It receives and must return a canonical `{:ok | :error, value, effects}` result.
-- The active effect policy filters effects returned by `after_tool_call/3`.
-- Callback errors and invalid returns stop the current tool round.
+`before_tool_call/2` runs before validation and retries. It can change only
+`arguments`. Return `{:reject, reason}` to skip the action and the after hook.
+
+`after_tool_call/3` runs once after the last attempt. Return `{:reject, reason}`
+to withhold the result. The runtime keeps the effects that the active policy
+permits. It does not undo or repeat the action.
+
+Both forms of rejection send a tool error to the model. Other calls can run.
+Results keep the original call IDs, names and order. The model can correct
+the call or choose another step within the usual limits. The `retryable?`
+field advises the model. It does not trigger an execution retry.
+
+Use `Jido.AI.Error.error_envelope/4` to give the model a safe message and
+details. An atom supplies a short reason. For a tuple such as
+`{:unknown_reference, private_value}`, only the type reaches the model.
+Other unstructured reasons produce a generic error.
+
+The error details include `interceptor_stage` and `execution_status`
+(`skipped`, `ok` or `error`). The `[:jido, :ai, :tool, :rejected]` event
+reports these fields and the error type. When the agent has an after hook,
+execution telemetry omits the raw output because the hook has yet to run.
+
+### Update Existing Callbacks
+
+Keep `{:error, reason}` for a failure that must stop the round. Change it to
+`{:reject, reason}` only when the model can continue. An invalid callback
+return still stops the round. The before hook still accepts `{:interrupt, value}`.
+Existing after hooks can still return `{:ok, {:error, error, effects}}`.
 
 Callbacks receive the configured tool context plus runtime data such as
 `:state`, `:request_id`, and `:agent_id`. Keep callback work short. The

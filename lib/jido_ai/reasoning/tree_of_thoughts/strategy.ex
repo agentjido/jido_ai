@@ -420,7 +420,7 @@ defmodule Jido.AI.Reasoning.TreeOfThoughts.Strategy do
         }
 
         case maybe_after_tool_call(config[:agent_module], tool_call, result, context) do
-          {:ok, result} ->
+          {outcome, result} when outcome in [:ok, :reject] ->
             store_tool_result(agent, state, config, policy, tool_call_id, params[:tool_name], result)
 
           {:error, reason} ->
@@ -453,7 +453,7 @@ defmodule Jido.AI.Reasoning.TreeOfThoughts.Strategy do
   end
 
   defp fail_tool_interceptor(agent, state, reason) do
-    request_id = state[:last_request_id] || ""
+    request_id = tool_request_id(agent, state) || ""
 
     state =
       state
@@ -555,7 +555,7 @@ defmodule Jido.AI.Reasoning.TreeOfThoughts.Strategy do
         apply_machine_update(agent, {:llm_result, llm_call_id, {:error, :max_tool_round_trips_reached}}, config)
 
       true ->
-        request_id = state[:last_request_id]
+        request_id = tool_request_id(agent, state)
         iteration = state[:iteration] || 0
         state_snapshot = normalize_map_opt(Map.get(agent, :state, %{}))
 
@@ -570,7 +570,7 @@ defmodule Jido.AI.Reasoning.TreeOfThoughts.Strategy do
                     Directive.EmitToolError.new!(%{
                       id: call.call_id,
                       tool_name: call.tool_name,
-                      error: %{type: :not_found, message: "Tool not found: #{call.tool_name}"},
+                      error: call[:rejection] || %{type: :not_found, message: "Tool not found: #{call.tool_name}"},
                       metadata: %{
                         request_id: request_id,
                         run_id: request_id,
@@ -656,6 +656,11 @@ defmodule Jido.AI.Reasoning.TreeOfThoughts.Strategy do
               prepared = call |> Map.put(:arguments, transformed.arguments) |> Map.put(:action_module, action_module)
               {:cont, {:ok, [prepared | acc]}}
 
+            {:reject, error} ->
+              # EmitToolError supplies the correlated result. Leave the action
+              # module unset so neither execution nor the after hook runs.
+              {:cont, {:ok, [Map.put(call, :rejection, error) | acc]}}
+
             {:interrupt, interrupt} ->
               {:halt, {:interrupt, interrupt}}
 
@@ -680,9 +685,13 @@ defmodule Jido.AI.Reasoning.TreeOfThoughts.Strategy do
 
   defp maybe_after_tool_call(_agent_module, _tool_call, result, _context), do: {:ok, Effects.normalize_result(result)}
 
+  defp tool_request_id(agent, state) do
+    state[:last_request_id] || agent.state[:last_request_id] || state[:current_call_id]
+  end
+
   defp tool_interceptor_context(agent, state, config) do
     tool_context = config[:tool_context] || %{}
-    request_id = state[:last_request_id]
+    request_id = tool_request_id(agent, state)
 
     Map.merge(tool_context, %{
       state: normalize_map_opt(Map.get(agent, :state, %{})),
