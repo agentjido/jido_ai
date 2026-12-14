@@ -32,6 +32,10 @@ defmodule Jido.AI.ToTAgent do
   - `:evaluation_prompt` - Custom prompt for thought evaluation
   - `:skills` - Additional skills to attach to the agent (TaskSupervisorSkill is auto-included)
 
+  To enable tool calls, set `tools: [MyApp.Actions.GetTicket]`. The agent
+  supports both `Jido.AI.ToolInterceptor` callbacks. Return `{:reject, reason}`
+  to reject one call and let the model continue within `:max_tool_round_trips`.
+
   ## Generated Functions
 
   - `explore/2,3` - Async: sends prompt, returns `{:ok, %Request{}}` for later awaiting
@@ -135,8 +139,8 @@ defmodule Jido.AI.ToTAgent do
     convergence_window = Keyword.get(opts, :convergence_window, @default_convergence_window)
     min_score_improvement = Keyword.get(opts, :min_score_improvement, @default_min_score_improvement)
     max_parse_retries = Keyword.get(opts, :max_parse_retries, @default_max_parse_retries)
-    tools = Keyword.get(opts, :tools, [])
-    tool_context = Keyword.get(opts, :tool_context, %{})
+    tools = opts |> Keyword.get(:tools, []) |> Jido.AI.Agent.expand_and_eval_literal_option(__CALLER__)
+    tool_context = opts |> Keyword.get(:tool_context, %{}) |> Jido.AI.Agent.expand_and_eval_literal_option(__CALLER__)
     tool_timeout_ms = Keyword.get(opts, :tool_timeout_ms, 15_000)
     tool_max_retries = Keyword.get(opts, :tool_max_retries, 1)
     tool_retry_backoff_ms = Keyword.get(opts, :tool_retry_backoff_ms, 200)

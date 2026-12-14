@@ -163,6 +163,32 @@ defmodule Jido.AI.ToolInterceptorTest do
     refute inspect(error) =~ "private-output"
   end
 
+  test "malformed envelopes do not carry private fields to the model" do
+    call = %{id: "call-1", name: "search", arguments: %{}, action_module: SearchAction}
+
+    for reason <- [
+          %{type: 42, message: "bad type", internal: "private"},
+          %{"type" => %{}, "message" => "private"},
+          %{type: :invalid, message: "bad details", details: "private"}
+        ] do
+      assert {:reject, error} = ToolInterceptor.before_tool_call(ConfigurableAgent, call, %{outcome: {:reject, reason}})
+      refute inspect(error) =~ "private"
+    end
+  end
+
+  test "only the runtime can set the rejection stage and execution status" do
+    call = %{id: "call-1", name: "search", arguments: %{}, action_module: SearchAction}
+
+    reason = %{
+      "type" => "validation",
+      "message" => "Copy the reference",
+      "details" => %{"execution_status" => "ok", "interceptor_stage" => "after_tool_call", "field" => "ticket"}
+    }
+
+    assert {:reject, error} = ToolInterceptor.before_tool_call(ConfigurableAgent, call, %{outcome: {:reject, reason}})
+    assert error.details == %{"field" => "ticket", execution_status: :skipped, interceptor_stage: :before_tool_call}
+  end
+
   test "rejection preserves the original execution status and applies the effect policy" do
     call = %{id: "call-1", name: "search", arguments: %{}, action_module: SearchAction}
     effect = %Jido.Agent.StateOp.SetState{attrs: %{sent: true}}

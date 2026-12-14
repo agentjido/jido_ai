@@ -118,6 +118,9 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
     @behaviour Jido.AI.ToolInterceptor
 
     @impl true
+    def before_tool_call(%{id: "fail"}, _), do: {:error, :unavailable}
+    def before_tool_call(%{id: "pause"}, _), do: {:interrupt, :review}
+
     def before_tool_call(%{arguments: %{"ref" => "abcd"}}, _context) do
       {:reject, Jido.AI.Error.error_envelope(:unknown_reference, "Copy the exact reference.", %{}, true)}
     end
@@ -125,6 +128,8 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
     def before_tool_call(call, _context), do: {:ok, call}
 
     @impl true
+    def after_tool_call(%{id: "fail_after"}, _, _), do: {:error, :unavailable}
+
     def after_tool_call(call, result, context) do
       send(context.test_pid, {:after_hook, call.id})
 
@@ -794,16 +799,55 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
     assert %{attempts: 1, rejected?: true, result: {:error, %{details: %{execution_status: :ok}}, [_]}} = c.data
     refute inspect(events, limit: :infinity) =~ "withheld-value"
 
-    assert_receive {:observed, ^rejected,
-                    %{tool_call_id: "b", interceptor_stage: :before_tool_call, execution_status: :skipped}}
+    llm_call_id = b.llm_call_id
+    assert is_binary(llm_call_id)
 
     assert_receive {:observed, ^rejected,
-                    %{tool_call_id: "c", interceptor_stage: :after_tool_call, execution_status: :ok} = meta}
+                    %{
+                      tool_call_id: "b",
+                      interceptor_stage: :before_tool_call,
+                      execution_status: :skipped,
+                      strategy: :react,
+                      iteration: 1,
+                      llm_call_id: ^llm_call_id
+                    }}
+
+    assert_receive {:observed, ^rejected,
+                    %{
+                      tool_call_id: "c",
+                      interceptor_stage: :after_tool_call,
+                      execution_status: :ok,
+                      strategy: :react,
+                      iteration: 1,
+                      llm_call_id: ^llm_call_id
+                    } = meta}
 
     assert_receive {:observed, ^stop, %{tool_call_id: "c"} = execution}
     refute inspect({meta, execution}) =~ "withheld-value"
     refute Map.has_key?(execution, :tool_result)
     assert %{kind: :request_completed, data: %{result: "Done"}} = List.last(events)
+  end
+
+  test "a rejection does not mask a terminal error or interrupt during preparation" do
+    for {id, reason} <- [
+          {"fail", {:tool_interceptor, :before_tool_call, RejectingAgent, :unavailable}},
+          {"pause", {:interrupt, :review}}
+        ] do
+      events = reference_rounds([[{"ok", "lookup"}, {"bad", "abcd"}, {id, "lookup"}]])
+      assert %{kind: :request_failed, data: %{error_type: :tool_interceptor, error: ^reason}} = List.last(events)
+      refute_received {:executed, _, _, _}
+      refute_received {:model_tools, [_ | _]}
+    end
+  end
+
+  test "a terminal after hook error stops the turn after a sibling rejection" do
+    events = reference_rounds([[{"bad", "abcd"}, {"fail_after", "lookup"}]])
+    assert_receive {:executed, "fail_after", "lookup", _}
+    refute_received {:executed, _, _, _}
+    refute_received {:model_tools, [_ | _]}
+
+    assert %{kind: :request_failed, data: %{error: {:tool_interceptor, :after_tool_call, RejectingAgent, :unavailable}}} =
+             List.last(events)
   end
 
   test "repeated pre-execution rejection consumes the iteration budget" do

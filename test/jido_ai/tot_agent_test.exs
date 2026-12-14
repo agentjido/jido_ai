@@ -2,6 +2,35 @@ defmodule Jido.AI.ToTAgentTest do
   use ExUnit.Case, async: true
 
   alias Jido.Agent.Strategy.State, as: StratState
+  alias Jido.AgentServer.DirectiveExec
+  alias Jido.AI.Directive.{EmitToolError, LLMStream, ToolExec}
+  alias Jido.AI.TestSupport.DirectiveExec, as: DirectiveSupport
+
+  defmodule TicketTool do
+    use Jido.Action,
+      name: "ticket",
+      description: "Update a ticket",
+      schema: Zoi.object(%{})
+
+    def run(_, %{tenant: %{name: "demo"}}) do
+      {:ok, %{text: "private receipt"}, [%Jido.Agent.StateOp.SetState{attrs: %{sent: true}}]}
+    end
+  end
+
+  defmodule TicketAgent do
+    use Jido.AI.ToTAgent,
+      name: "ticket_agent",
+      tools: [TicketTool],
+      tool_context: %{tenant: %{name: "demo"}},
+      max_tool_round_trips: 1
+
+    @impl Jido.AI.ToolInterceptor
+    def before_tool_call(%{id: "skip"}, _), do: {:reject, :invalid_reference}
+    def before_tool_call(call, _), do: {:ok, call}
+
+    @impl Jido.AI.ToolInterceptor
+    def after_tool_call(%{id: "send"}, {:ok, %{text: "private receipt"}, _}, _), do: {:reject, :withheld}
+  end
 
   defmodule TestToTAgent do
     use Jido.AI.ToTAgent,
@@ -150,6 +179,59 @@ defmodule Jido.AI.ToTAgentTest do
       assert Map.has_key?(agent.state, :completed)
       assert agent.state.completed == false
     end
+  end
+
+  test "a tool round with missing or duplicate IDs fails before dispatch" do
+    for ids <- [["send", ""], ["send", "send"]] do
+      {agent, [initial]} = TicketAgent.cmd(TicketAgent.new(), {:tot_start, %{prompt: "Update", request_id: "req"}})
+      calls = for id <- ids, do: %{id: id, name: "ticket", arguments: %{}}
+      turn = %{type: :tool_calls, tool_calls: calls}
+      {agent, []} = TicketAgent.cmd(agent, {:tot_llm_result, %{call_id: initial.id, result: {:ok, turn}}})
+      assert StratState.get(agent, %{}).result.diagnostics.error == ":invalid_tool_call_ids"
+    end
+  end
+
+  test "a public agent processes streamed tool turns and does not replay rejected actions" do
+    {agent, [initial]} = TicketAgent.cmd(TicketAgent.new(), {:tot_start, %{prompt: "Update", request_id: "req"}})
+    assert [%{name: "ticket"}] = initial.tools
+
+    calls = for id <- ~w(skip send), do: %{id: id, name: "ticket", arguments: %{}}
+    turn = Jido.AI.Turn.from_result_map(%{type: :tool_calls, tool_calls: calls})
+    signal = Jido.AI.Signal.LLMResponse.new!(%{call_id: initial.id, result: {:ok, turn, []}})
+    {agent, []} = TicketAgent.cmd(agent, {:tot_llm_result, %{signal.data | call_id: "stale"}})
+    response = {:tot_llm_result, signal.data}
+    {agent, [skip, send_tool]} = TicketAgent.cmd(agent, response)
+    assert %EmitToolError{id: "skip"} = skip
+    assert %ToolExec{id: "send", request_id: "req"} = send_tool
+    {agent, []} = TicketAgent.cmd(agent, response)
+
+    state = DirectiveSupport.state_with_supervisor(start_supervised!(Task.Supervisor))
+    assert {:async, nil, _} = DirectiveExec.exec(send_tool, nil, state)
+    sent = DirectiveSupport.assert_signal_cast("ai.tool.result")
+    {agent, []} = TicketAgent.cmd(agent, {:tot_tool_result, sent.data})
+    {agent, []} = TicketAgent.cmd(agent, {:tot_tool_result, %{sent.data | result: {:ok, :duplicate, []}}})
+
+    assert {:ok, _} = DirectiveExec.exec(skip, nil, state)
+    skipped = DirectiveSupport.assert_signal_cast("ai.tool.result")
+    {agent, [%LLMStream{} = followup]} = TicketAgent.cmd(agent, {:tot_tool_result, skipped.data})
+    assert agent.state.sent
+    assert followup.id == initial.id
+
+    results =
+      for %{role: :tool} = message <- followup.context do
+        text = Jido.AI.Turn.extract_from_content(message.content)
+        refute text =~ "private receipt"
+        {message.tool_call_id, Jason.decode!(text)}
+      end
+
+    assert [
+             {"skip", %{"ok" => false, "error" => %{"message" => "invalid_reference"}}},
+             {"send", %{"ok" => false, "error" => %{"message" => "withheld"}}}
+           ] = results
+
+    {agent, []} = TicketAgent.cmd(agent, response)
+    assert StratState.get(agent, %{}).status == :error
+    assert StratState.get(agent, %{}).result.diagnostics.error == ":max_tool_round_trips_reached"
   end
 
   describe "plugins" do

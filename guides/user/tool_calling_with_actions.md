@@ -244,7 +244,9 @@ field advises the model. It does not trigger an execution retry.
 Use `Jido.AI.Error.error_envelope/4` to give the model a safe message and
 details. An atom supplies a short reason. For a tuple such as
 `{:unknown_reference, private_value}`, only the type reaches the model.
-Other unstructured reasons produce a generic error.
+Other unstructured reasons and malformed envelopes produce a generic error.
+The runtime sets `interceptor_stage` and `execution_status`. An interceptor
+cannot override these fields.
 
 The error details include `interceptor_stage` and `execution_status`
 (`skipped`, `ok` or `error`). The `[:jido, :ai, :tool, :rejected]` event

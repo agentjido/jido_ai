@@ -836,7 +836,10 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
     tool_config = %{config | tools: effective_tools}
     agent_module = Map.get(context, :agent_module)
 
-    with {:ok, prepared} <- prepare_tool_calls(tool_calls, agent_module, context, effective_tools) do
+    interceptor_context =
+      Map.merge(context, %{iteration: state.iteration, strategy: :react, llm_call_id: state.llm_call_id})
+
+    with {:ok, prepared} <- prepare_tool_calls(tool_calls, agent_module, interceptor_context, effective_tools) do
       pending = Enum.reject(prepared, &(&1.status == :rejected))
 
       case preflight_tool_calls(pending, context) do
@@ -884,7 +887,7 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
             |> ordered_tool_results(results)
             |> Enum.reduce_while({:ok, state, state.context, []}, fn
               {pending_call, result, attempts, duration_ms}, {:ok, acc, context_acc, result_acc} ->
-                case maybe_after_tool_call(agent_module, pending_call, result, context) do
+                case maybe_after_tool_call(agent_module, pending_call, result, interceptor_context) do
                   {outcome, transformed_result} when outcome in [:ok, :reject] ->
                     refs = durable_tool_result_refs(pending_call.name, transformed_result, tool_config.tools)
                     content = Turn.format_tool_result_content(transformed_result)

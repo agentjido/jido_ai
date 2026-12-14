@@ -178,7 +178,7 @@ defmodule Jido.AI.ToolInterceptor do
 
     metadata =
       context
-      |> Map.take([:request_id, :run_id, :agent_id, :iteration, :strategy])
+      |> Map.take([:request_id, :run_id, :agent_id, :iteration, :strategy, :llm_call_id])
       |> Map.merge(details)
       |> Map.merge(%{
         tool_call_id: call.id,
@@ -194,11 +194,23 @@ defmodule Jido.AI.ToolInterceptor do
 
   # Error.normalize/4 can inspect arbitrary terms. Only an explicit error
   # envelope should carry application data into the model's context.
-  defp rejection_error(%{type: _, message: message} = reason, details) when is_binary(message),
-    do: Error.normalize(reason, :tool_rejected, "Tool call rejected", details)
+  defp rejection_error(%{} = reason, details) when not is_struct(reason) do
+    type = Map.get(reason, :type, reason["type"])
+    message = Map.get(reason, :message, reason["message"])
+    fields = Map.get(reason, :details, Map.get(reason, "details", %{}))
 
-  defp rejection_error(%{"type" => _, "message" => message} = reason, details) when is_binary(message),
-    do: Error.normalize(reason, :tool_rejected, "Tool call rejected", details)
+    if (is_atom(type) or is_binary(type)) and type not in [nil, true, false] and
+         is_binary(message) and is_map(fields) and not is_struct(fields) do
+      # Atom and string keys encode to the same JSON field. Reserve both
+      # spellings for the runtime so readers see exactly one outcome.
+      fields = Map.drop(fields, ["interceptor_stage", "execution_status"])
+      envelope = Map.take(reason, [:retryable?, :retryable, "retryable?", "retryable"])
+      envelope = Map.merge(envelope, %{type: type, message: message, details: fields})
+      Error.normalize(envelope, :tool_rejected, "Tool call rejected", details)
+    else
+      Error.error_envelope(:tool_rejected, "Tool call rejected", details)
+    end
+  end
 
   defp rejection_error(reason, details) when is_atom(reason),
     do: Error.normalize(reason, :tool_rejected, "Tool call rejected", details)

@@ -486,7 +486,7 @@ defmodule Jido.AI.Reasoning.TreeOfThoughts.StrategyTest do
 
       assert [
                %Jido.AI.Directive.ToolExec{id: "keep"},
-               %Jido.AI.Directive.EmitToolError{id: "skip", error: error},
+               %Jido.AI.Directive.EmitToolError{id: "skip", error: %{details: %{execution_status: :skipped}}},
                %Jido.AI.Directive.ToolExec{id: "hide"}
              ] = directives
 
@@ -501,10 +501,13 @@ defmodule Jido.AI.Reasoning.TreeOfThoughts.StrategyTest do
 
       effects = [%StateOp.SetState{attrs: %{sent: true}}]
       {agent, []} = deliver.(agent, "hide", {:ok, %{value: "private"}, effects})
-      {agent, []} = deliver.(agent, "skip", {:error, error, []})
+      # A delayed success signal cannot replace a skipped call or add effects.
+      stale_effects = [%StateOp.SetState{attrs: %{stale: true}}]
+      {agent, []} = deliver.(agent, "skip", {:ok, %{value: "stale"}, stale_effects})
       {agent, [followup]} = deliver.(agent, "keep", {:ok, %{value: "visible"}, []})
 
       assert agent.state.sent
+      refute agent.state[:stale]
       assert %Jido.AI.Directive.LLMStream{id: ^llm_id} = followup
       assert tool_message_ids(followup.context) == ~w(keep skip hide)
       [accepted, skipped, withheld] = tool_message_contents(followup.context)
