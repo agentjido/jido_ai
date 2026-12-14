@@ -14,6 +14,11 @@ defmodule Jido.AI.ToolInterceptor do
   It can change the result payload and effects. The runtime applies the active
   effect policy to the returned effects.
 
+  Return `{:reject, reason}` from either hook to send a tool error to the
+  model and continue the turn. Rejection does not trigger execution retries.
+  Use a `Jido.AI.Error.error_envelope/4` with a message and details that are
+  safe for the model. Do not include the rejected output in the reason.
+
   Hooks run in the strategy execution path. They must return quickly and must
   not depend on being called from the action process. A callback error, invalid
   return, exception, throw, or exit stops the current tool round with a
@@ -24,7 +29,7 @@ defmodule Jido.AI.ToolInterceptor do
   invoke agent callbacks.
   """
 
-  alias Jido.AI.Effects
+  alias Jido.AI.{Effects, Error, Observe}
 
   @type tool_call :: %{
           required(:id) => String.t(),
@@ -38,30 +43,35 @@ defmodule Jido.AI.ToolInterceptor do
   @doc """
   Transforms a resolved tool call before argument validation and execution.
 
-  The callback can change only `tool_call.arguments`. Return `{:interrupt,
-  value}` to stop the current tool round without executing the tool.
+  The callback can change only `tool_call.arguments`. Return `{:reject, reason}`
+  to skip this call, including its after hook. Other calls can still run.
+  Return `{:error, reason}` or `{:interrupt, value}` to stop the round.
   """
   @callback before_tool_call(tool_call(), map()) ::
-              {:ok, tool_call()} | {:error, term()} | {:interrupt, term()}
+              {:ok, tool_call()} | {:reject, term()} | {:error, term()} | {:interrupt, term()}
 
   @doc """
   Transforms the final canonical result after tool retries finish.
 
-  Return the transformed result inside `{:ok, result}`. Return `{:error,
-  reason}` to stop the current tool round because the interceptor failed.
+  Return the transformed result inside `{:ok, result}`. Return `{:reject, reason}`
+  to withhold the result and keep its permitted effects. The runtime does
+  not repeat the action. Return `{:error, reason}` to stop the round.
   """
   @callback after_tool_call(tool_call(), tool_result(), map()) ::
-              {:ok, tool_result()} | {:error, term()}
+              {:ok, tool_result()} | {:reject, term()} | {:error, term()}
 
   @optional_callbacks before_tool_call: 2, after_tool_call: 3
 
   @doc false
   @spec before_tool_call(module() | nil, map(), map()) ::
-          {:ok, tool_call()} | {:error, term()} | {:interrupt, term()}
+          {:ok, tool_call()} | {:reject, Error.error_envelope()} | {:error, term()} | {:interrupt, term()}
   def before_tool_call(agent_module, tool_call, context) when is_map(tool_call) and is_map(context) do
     with {:ok, original} <- normalize_tool_call(tool_call),
          {:ok, callback_result} <- invoke_before_callback(agent_module, original, context) do
-      normalize_before_result(callback_result, original, agent_module)
+      case callback_result do
+        {:reject, reason} -> {:reject, rejection(reason, original, :before_tool_call, :skipped, context)}
+        other -> normalize_before_result(other, original, agent_module)
+      end
     end
   end
 
@@ -70,13 +80,22 @@ defmodule Jido.AI.ToolInterceptor do
   end
 
   @doc false
-  @spec after_tool_call(module() | nil, tool_call(), term(), map()) :: {:ok, tool_result()} | {:error, term()}
+  @spec after_tool_call(module() | nil, tool_call(), term(), map()) ::
+          {:ok, tool_result()} | {:reject, tool_result()} | {:error, term()}
   def after_tool_call(agent_module, tool_call, result, context) when is_map(tool_call) and is_map(context) do
     with {:ok, normalized_call} <- normalize_tool_call(tool_call),
          normalized_result <- Effects.normalize_result(result),
          {:ok, callback_result} <-
            invoke_after_callback(agent_module, normalized_call, normalized_result, context) do
-      normalize_after_result(callback_result, agent_module, context)
+      case callback_result do
+        {:reject, reason} ->
+          {status, _, effects} = normalized_result
+          error = rejection(reason, normalized_call, :after_tool_call, status, context)
+          {:reject, filter_result({:error, error, effects}, context)}
+
+        other ->
+          normalize_after_result(other, agent_module, context)
+      end
     end
   end
 
@@ -132,9 +151,7 @@ defmodule Jido.AI.ToolInterceptor do
   defp normalize_after_result({:ok, result}, agent_module, context) do
     case canonical_tool_result(result) do
       {:ok, normalized_result} ->
-        policy = Effects.policy_from_context(context, Effects.default_policy())
-        {filtered_result, _stats} = Effects.filter_result(normalized_result, policy)
-        {:ok, filtered_result}
+        {:ok, filter_result(normalized_result, context)}
 
       :error ->
         {:error, {:invalid_tool_interceptor_result, :after_tool_call, agent_module, {:ok, result}}}
@@ -148,6 +165,60 @@ defmodule Jido.AI.ToolInterceptor do
   defp normalize_after_result(other, agent_module, _context) do
     {:error, {:invalid_tool_interceptor_result, :after_tool_call, agent_module, other}}
   end
+
+  defp filter_result(result, context) do
+    policy = Effects.policy_from_context(context, Effects.default_policy())
+    {filtered, _stats} = Effects.filter_result(result, policy)
+    filtered
+  end
+
+  defp rejection(reason, call, stage, status, context) do
+    details = %{interceptor_stage: stage, execution_status: status}
+    error = rejection_error(reason, details)
+
+    metadata =
+      context
+      |> Map.take([:request_id, :run_id, :agent_id, :iteration, :strategy, :llm_call_id])
+      |> Map.merge(details)
+      |> Map.merge(%{
+        tool_call_id: call.id,
+        tool_name: call.name,
+        operation: :tool_interceptor,
+        error_type: error.type,
+        termination_reason: :rejected
+      })
+
+    Observe.emit(context[:observability], Observe.tool(:rejected), %{}, metadata)
+    error
+  end
+
+  # Error.normalize/4 can inspect arbitrary terms. Only an explicit error
+  # envelope should carry application data into the model's context.
+  defp rejection_error(%{} = reason, details) when not is_struct(reason) do
+    type = Map.get(reason, :type, reason["type"])
+    message = Map.get(reason, :message, reason["message"])
+    fields = Map.get(reason, :details, Map.get(reason, "details", %{}))
+
+    if (is_atom(type) or is_binary(type)) and type not in [nil, true, false] and
+         is_binary(message) and is_map(fields) and not is_struct(fields) do
+      # Atom and string keys encode to the same JSON field. Reserve both
+      # spellings for the runtime so readers see exactly one outcome.
+      fields = Map.drop(fields, ["interceptor_stage", "execution_status"])
+      envelope = Map.take(reason, [:retryable?, :retryable, "retryable?", "retryable"])
+      envelope = Map.merge(envelope, %{type: type, message: message, details: fields})
+      Error.normalize(envelope, :tool_rejected, "Tool call rejected", details)
+    else
+      Error.error_envelope(:tool_rejected, "Tool call rejected", details)
+    end
+  end
+
+  defp rejection_error(reason, details) when is_atom(reason),
+    do: Error.normalize(reason, :tool_rejected, "Tool call rejected", details)
+
+  defp rejection_error({type, _private}, details) when is_atom(type),
+    do: Error.error_envelope(type, "Tool call rejected", details)
+
+  defp rejection_error(_reason, details), do: Error.error_envelope(:tool_rejected, "Tool call rejected", details)
 
   defp canonical_tool_result({status, _payload, effects} = result)
        when status in [:ok, :error] and is_list(effects),

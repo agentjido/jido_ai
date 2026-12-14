@@ -33,6 +33,14 @@ defmodule Jido.AI.Reasoning.TreeOfThoughts.StrategyTest do
     end
   end
 
+  defmodule RejectingAgent do
+    def before_tool_call(%{id: "skip"}, _context), do: {:reject, :invalid_reference}
+    def before_tool_call(call, _context), do: {:ok, call}
+
+    def after_tool_call(%{id: "hide"}, _result, _context), do: {:reject, :unsafe_result}
+    def after_tool_call(%{id: "keep"}, result, _context), do: {:ok, result}
+  end
+
   defmodule OrderingSlowTool do
     use Jido.Action,
       name: "ordering_slow_tool",
@@ -461,6 +469,54 @@ defmodule Jido.AI.Reasoning.TreeOfThoughts.StrategyTest do
   end
 
   describe "tool round ordering" do
+    test "a skipped call and a withheld result resume with ordered tool messages and permitted effects" do
+      agent = create_agent(tools: [OrderingFastTool], agent_module: RejectingAgent)
+      start = %Jido.Instruction{action: TreeOfThoughts.start_action(), params: %{prompt: "Use tools"}}
+      {agent, _} = TreeOfThoughts.cmd(agent, [start], %{})
+      llm_id = StratState.get(agent, %{}).current_call_id
+      name = OrderingFastTool.name()
+      calls = for id <- ~w(keep skip hide), do: %{id: id, name: name, arguments: %{}}
+
+      request = %Jido.Instruction{
+        action: TreeOfThoughts.llm_result_action(),
+        params: %{call_id: llm_id, result: %{type: :tool_calls, tool_calls: calls, usage: %{}}}
+      }
+
+      {agent, directives} = TreeOfThoughts.cmd(agent, [request], %{})
+
+      assert [
+               %Jido.AI.Directive.ToolExec{id: "keep"},
+               %Jido.AI.Directive.EmitToolError{id: "skip", error: %{details: %{execution_status: :skipped}}},
+               %Jido.AI.Directive.ToolExec{id: "hide"}
+             ] = directives
+
+      deliver = fn agent, id, result ->
+        instruction = %Jido.Instruction{
+          action: TreeOfThoughts.tool_result_action(),
+          params: %{call_id: id, tool_name: name, result: result}
+        }
+
+        TreeOfThoughts.cmd(agent, [instruction], %{})
+      end
+
+      effects = [%StateOp.SetState{attrs: %{sent: true}}]
+      {agent, []} = deliver.(agent, "hide", {:ok, %{value: "private"}, effects})
+      # A delayed success signal cannot replace a skipped call or add effects.
+      stale_effects = [%StateOp.SetState{attrs: %{stale: true}}]
+      {agent, []} = deliver.(agent, "skip", {:ok, %{value: "stale"}, stale_effects})
+      {agent, [followup]} = deliver.(agent, "keep", {:ok, %{value: "visible"}, []})
+
+      assert agent.state.sent
+      refute agent.state[:stale]
+      assert %Jido.AI.Directive.LLMStream{id: ^llm_id} = followup
+      assert tool_message_ids(followup.context) == ~w(keep skip hide)
+      [accepted, skipped, withheld] = tool_message_contents(followup.context)
+      assert accepted =~ "visible"
+      assert skipped =~ "invalid_reference"
+      assert withheld =~ "unsafe_result"
+      refute withheld =~ "private"
+    end
+
     test "applies effects and builds follow-up tool messages in original call order" do
       agent = create_agent(tools: [OrderingSlowTool, OrderingFastTool])
 

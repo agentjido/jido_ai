@@ -223,8 +223,9 @@ defmodule Jido.AI.Observe do
 
   defp valid_event?([:jido, :ai, :llm, event]) when event in [:span, :start, :delta, :complete, :error], do: true
 
-  defp valid_event?([:jido, :ai, :tool, event]) when event in [:span, :start, :retry, :complete, :error, :timeout],
-    do: true
+  defp valid_event?([:jido, :ai, :tool, event])
+       when event in [:span, :start, :retry, :complete, :error, :timeout, :rejected],
+       do: true
 
   defp valid_event?([:jido, :ai, :request, event]) when event in [:start, :complete, :failed, :rejected, :cancelled],
     do: true

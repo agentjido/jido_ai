@@ -384,14 +384,20 @@ defmodule Jido.AI.Reasoning.TreeOfThoughts.Strategy do
     state = StratState.get(agent, %{})
 
     cond do
-      has_pending_tool_round?(state, call_id) ->
-        apply_machine_update(agent, {:llm_result, call_id, result}, config)
+      state[:current_call_id] != call_id or state[:status] not in [:generating, :evaluating] ->
+        {agent, []}
 
-      tooling_enabled?(config) and llm_turn_needs_tools?(result) ->
-        start_tool_round(agent, state, call_id, result, config)
+      has_pending_tool_round?(state, call_id) ->
+        {agent, []}
 
       true ->
-        apply_machine_update(agent, {:llm_result, call_id, result}, config)
+        with true <- tooling_enabled?(config),
+             %Turn{} = turn <- tool_turn(result),
+             true <- Turn.needs_tools?(turn) do
+          start_tool_round(agent, state, call_id, turn, config)
+        else
+          _ -> apply_machine_update(agent, {:llm_result, call_id, result}, config)
+        end
     end
   end
 
@@ -402,11 +408,20 @@ defmodule Jido.AI.Reasoning.TreeOfThoughts.Strategy do
   defp process_tool_result(agent, %{call_id: tool_call_id} = params, config) when is_binary(tool_call_id) do
     state = StratState.get(agent, %{})
     pending_calls = state[:pending_tool_calls] || %{}
+    completed = state[:pending_tool_results] || %{}
     policy = config[:effect_policy] || Effects.default_policy()
 
     case Map.fetch(pending_calls, tool_call_id) do
       :error ->
         {agent, []}
+
+      {:ok, _} when is_map_key(completed, tool_call_id) ->
+        {agent, []}
+
+      {:ok, %{rejection: error, tool_name: name}} ->
+        # A skipped call has no action result or effects. Use the rejection
+        # we recorded even if a late signal carries a different payload.
+        store_tool_result(agent, state, config, policy, tool_call_id, name, {:error, error, []})
 
       {:ok, pending} ->
         result = normalize_tool_result(params[:result])
@@ -420,7 +435,7 @@ defmodule Jido.AI.Reasoning.TreeOfThoughts.Strategy do
         }
 
         case maybe_after_tool_call(config[:agent_module], tool_call, result, context) do
-          {:ok, result} ->
+          {outcome, result} when outcome in [:ok, :reject] ->
             store_tool_result(agent, state, config, policy, tool_call_id, params[:tool_name], result)
 
           {:error, reason} ->
@@ -453,7 +468,7 @@ defmodule Jido.AI.Reasoning.TreeOfThoughts.Strategy do
   end
 
   defp fail_tool_interceptor(agent, state, reason) do
-    request_id = state[:last_request_id] || ""
+    request_id = tool_request_id(agent, state) || ""
 
     state =
       state
@@ -533,29 +548,28 @@ defmodule Jido.AI.Reasoning.TreeOfThoughts.Strategy do
     is_list(config[:reqllm_tools]) and config[:reqllm_tools] != [] and is_map(config[:actions_by_name])
   end
 
-  defp llm_turn_needs_tools?(result) do
-    result
-    |> Turn.from_result_map()
-    |> Turn.needs_tools?()
-  rescue
-    _ -> false
-  end
+  # LLMStream sends a canonical result triple. Direct strategy callers can
+  # still supply a legacy pair or a classified turn map.
+  defp tool_turn({:ok, %{} = turn, _effects}), do: Turn.from_result_map(turn)
+  defp tool_turn({:ok, %{} = turn}), do: Turn.from_result_map(turn)
+  defp tool_turn(%{} = turn), do: Turn.from_result_map(turn)
+  defp tool_turn(_), do: nil
 
-  defp start_tool_round(agent, state, llm_call_id, result, config) do
-    turn = Turn.from_result_map(result)
+  defp start_tool_round(agent, state, llm_call_id, turn, config) do
     normalized_calls = normalize_tool_calls(turn.tool_calls)
+    ids = Enum.map(normalized_calls, & &1.call_id)
     round = get_in(state, [:tool_rounds, llm_call_id]) || 0
     max_round_trips = config[:max_tool_round_trips] || 3
 
     cond do
-      normalized_calls == [] ->
-        apply_machine_update(agent, {:llm_result, llm_call_id, result}, config)
+      ids == [] or "" in ids or length(ids) != length(turn.tool_calls) or Enum.uniq(ids) != ids ->
+        apply_machine_update(agent, {:llm_result, llm_call_id, {:error, :invalid_tool_call_ids}}, config)
 
       round >= max_round_trips ->
         apply_machine_update(agent, {:llm_result, llm_call_id, {:error, :max_tool_round_trips_reached}}, config)
 
       true ->
-        request_id = state[:last_request_id]
+        request_id = tool_request_id(agent, state)
         iteration = state[:iteration] || 0
         state_snapshot = normalize_map_opt(Map.get(agent, :state, %{}))
 
@@ -570,7 +584,7 @@ defmodule Jido.AI.Reasoning.TreeOfThoughts.Strategy do
                     Directive.EmitToolError.new!(%{
                       id: call.call_id,
                       tool_name: call.tool_name,
-                      error: %{type: :not_found, message: "Tool not found: #{call.tool_name}"},
+                      error: call[:rejection] || %{type: :not_found, message: "Tool not found: #{call.tool_name}"},
                       metadata: %{
                         request_id: request_id,
                         run_id: request_id,
@@ -638,9 +652,6 @@ defmodule Jido.AI.Reasoning.TreeOfThoughts.Strategy do
             tool_interceptor_request_error(agent, request_id, reason)
         end
     end
-  rescue
-    _ ->
-      apply_machine_update(agent, {:llm_result, llm_call_id, result}, config)
   end
 
   defp prepare_tool_calls(tool_calls, agent_module, context, actions_by_name) do
@@ -655,6 +666,11 @@ defmodule Jido.AI.Reasoning.TreeOfThoughts.Strategy do
             {:ok, transformed} ->
               prepared = call |> Map.put(:arguments, transformed.arguments) |> Map.put(:action_module, action_module)
               {:cont, {:ok, [prepared | acc]}}
+
+            {:reject, error} ->
+              # EmitToolError supplies the correlated result. Leave the action
+              # module unset so neither execution nor the after hook runs.
+              {:cont, {:ok, [Map.put(call, :rejection, error) | acc]}}
 
             {:interrupt, interrupt} ->
               {:halt, {:interrupt, interrupt}}
@@ -680,9 +696,13 @@ defmodule Jido.AI.Reasoning.TreeOfThoughts.Strategy do
 
   defp maybe_after_tool_call(_agent_module, _tool_call, result, _context), do: {:ok, Effects.normalize_result(result)}
 
+  defp tool_request_id(agent, state) do
+    state[:last_request_id] || agent.state[:last_request_id] || state[:current_call_id]
+  end
+
   defp tool_interceptor_context(agent, state, config) do
     tool_context = config[:tool_context] || %{}
-    request_id = state[:last_request_id]
+    request_id = tool_request_id(agent, state)
 
     Map.merge(tool_context, %{
       state: normalize_map_opt(Map.get(agent, :state, %{})),
@@ -690,6 +710,7 @@ defmodule Jido.AI.Reasoning.TreeOfThoughts.Strategy do
       agent_id: agent.id,
       request_id: request_id,
       run_id: request_id,
+      llm_call_id: state[:current_call_id],
       iteration: state[:iteration] || 0,
       strategy: :tot,
       tool_context: tool_context,

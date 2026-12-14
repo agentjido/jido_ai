@@ -364,7 +364,7 @@ defimpl Jido.AgentServer.DirectiveExec, for: Jido.AI.Directive.ToolExec do
     timeout_opts = if is_integer(timeout_ms) and timeout_ms > 0, do: [timeout: timeout_ms], else: []
 
     try do
-      telemetry_metadata = turn_telemetry_metadata(event_meta)
+      telemetry_metadata = turn_telemetry_metadata(event_meta, context)
 
       case action_module do
         nil ->
@@ -399,9 +399,9 @@ defimpl Jido.AgentServer.DirectiveExec, for: Jido.AI.Directive.ToolExec do
     end
   end
 
-  defp turn_telemetry_metadata(event_meta) when is_map(event_meta) do
+  defp turn_telemetry_metadata(event_meta, context) when is_map(event_meta) do
     call_id = Map.get(event_meta, :tool_call_id)
-    Map.put(event_meta, :call_id, call_id)
+    Map.merge(event_meta, %{call_id: call_id, tool_interceptor: context[:agent_module]})
   end
 
   defp normalize_result({:ok, result, effects}, _tool_name), do: {:ok, result, List.wrap(effects)}
