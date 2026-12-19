@@ -69,7 +69,7 @@ defmodule JidoAi.MixProject do
       {:jason, "~> 1.4"},
       {:splode, "~> 0.3.0"},
       {:yaml_elixir, "~> 2.12"},
-      {:zoi, "~> 0.18.11"},
+      {:zoi, "~> 0.18.11 or ~> 0.20.0"},
 
       # Dev/Test
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
