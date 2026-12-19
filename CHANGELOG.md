@@ -63,6 +63,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- changelog -->
 
+## [v2.5.0](https://github.com/agentjido/jido_ai/compare/v2.4.0...v2.5.0) (2026-12-19)
+
+
+
+
+### Features:
+
+* interceptors: support recoverable rejection of individual tool calls (#407) by mikehostetler
+
+* react: add a System One request transformer for per-turn tool and model routing (#378) by David Schainker
+
+### Bug Fixes:
+
+* deps: allow Zoi 0.20 with newer ReqLLM releases on V2 (#409) by mikehostetler
+
+* react: handle tool task timeouts (#403) by mikehostetler
+
+* deps: resolve idna security advisory (#400) by mikehostetler
+
+* react: handle mixed final tool calls (#393) by mikehostetler
+
+* context: preserve participant names (#392) by mikehostetler
+
+* expose native tool invocation IDs in action context (#389) by Julien
+
+* deps: update jsv to patched release (#391) by mikehostetler
+
+* react: scope response continuation to supported models (#386) by mikehostetler
+
+* deps: update decimal to patched 3.1.2 (#383) by mikehostetler
+
+* react: terminate parent requests on stream timeout (#382) by mikehostetler
+
+* agent: raise a clear CompileError for a non-literal tools option (#379) by David Schainker
+
 ## [v2.4.0](https://github.com/agentjido/jido_ai/compare/v2.3.0...v2.4.0) (2026-10-09)
 
 
