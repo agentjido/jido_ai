@@ -59,6 +59,7 @@ defmodule Jido.AI.Reasoning.ReAct.Config do
               model: Zoi.any(description: "Resolved ReqLLM model input"),
               system_prompt: Zoi.string() |> Zoi.nullish(),
               tools: Zoi.map() |> Zoi.default(%{}),
+              restrict_tools?: Zoi.boolean() |> Zoi.default(false),
               request_transformer: Zoi.atom() |> Zoi.nullish(),
               pending_input_server: Zoi.any() |> Zoi.nullish(),
               max_iterations: Zoi.integer() |> Zoi.default(@default_max_iterations),
@@ -150,6 +151,7 @@ defmodule Jido.AI.Reasoning.ReAct.Config do
       model: resolved_model,
       system_prompt: normalize_optional_binary(get_opt(opts_map, :system_prompt, nil)),
       tools: tools,
+      restrict_tools?: get_opt(opts_map, :restrict_tools?, false),
       request_transformer: normalize_request_transformer(get_opt(opts_map, :request_transformer, nil)),
       pending_input_server: get_opt(opts_map, :pending_input_server, nil),
       max_iterations:
@@ -198,6 +200,8 @@ defmodule Jido.AI.Reasoning.ReAct.Config do
       if ToolRegistry.catalog_tools?(config.tools),
         do: parts ++ [ToolRegistry.fingerprint(config.tools)],
         else: parts
+
+    parts = if config.restrict_tools?, do: parts ++ ["restricted"], else: parts
 
     :crypto.hash(:sha256, Enum.join(parts, "|"))
     |> Base.url_encode64(padding: false)

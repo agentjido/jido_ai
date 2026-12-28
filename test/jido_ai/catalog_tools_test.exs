@@ -4,6 +4,7 @@ defmodule Jido.AI.CatalogToolsTest do
   alias Jido.AI.{ToolAdapter, ToolRegistry, Turn}
   alias Jido.AI.Actions.ToolCalling.{ExecuteTool, ListTools}
   alias Jido.Action.Catalog.Entry
+  alias ReqLLM.{StreamChunk, StreamResponse}
 
   defmodule SharedAction do
     use Jido.Action, name: "shared_catalog_action", description: "Shared catalog callback", schema: []
@@ -134,6 +135,50 @@ defmodule Jido.AI.CatalogToolsTest do
 
     assert {:ok, _, []} = Turn.execute(entry.name, %{}, %{test_pid: self()}, tools: entry)
     assert_receive {:catalog_call, %{}, _}
+  end
+
+  test "stream decoding preserves lost and invalid arguments separately from an empty object" do
+    tool = Entry.from_module!(SharedAction)
+
+    for fragment <- ["{", "null", "{}"] do
+      {:ok, model} = ReqLLM.model("openai:gpt-4o-mini")
+      {:ok, handle} = StreamResponse.MetadataHandle.start_link(fn -> %{finish_reason: :tool_calls} end)
+
+      stream = %StreamResponse{
+        stream: [
+          StreamChunk.tool_call(tool.name, %{}, %{id: "tc1", index: 0}),
+          StreamChunk.meta(%{tool_call_args: %{index: 0, fragment: fragment}}),
+          StreamChunk.meta(%{finish_reason: :tool_calls})
+        ],
+        metadata_handle: handle,
+        cancel: fn -> :ok end,
+        model: model,
+        context: ReqLLM.Context.new([])
+      }
+
+      assert {:ok, response} = StreamResponse.process_stream(stream)
+      turn = Turn.from_response(response)
+      assert {:ok, [result]} = Turn.run_tool_calls(turn.tool_calls, %{test_pid: self()}, tools: [tool])
+
+      if fragment == "{}" do
+        assert {:ok, _, []} = result.raw_result
+        assert_received {:catalog_call, %{}, _}
+      else
+        assert {:error, %{type: :validation}, []} = result.raw_result
+        refute_received {:catalog_call, _, _}
+      end
+    end
+  end
+
+  test "named execution returns registry errors without calling the action", %{entries: [first, second]} do
+    params = %{tool_name: first.name, params: %{"sku" => "ABC"}}
+    context = %{tools: [first, %{second | name: first.name}], test_pid: self()}
+    assert {:error, {:tool_name_collision, "inventory_lookup"}} = ExecuteTool.run(params, context)
+
+    assert {:error, {:invalid_catalog_tool, :missing_id}} =
+             ExecuteTool.run(params, %{context | tools: [%{first | id: ""}]})
+
+    refute_received {:catalog_call, _, _}
   end
 
   test "tool listing and named execution share a catalog registry without exposing its metadata", %{entries: entries} do

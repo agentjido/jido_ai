@@ -3,7 +3,8 @@ defmodule Jido.AI.Reasoning.ReAct.State do
   Runtime state for a single ReAct run.
   """
 
-  alias Jido.AI.Reasoning.ReAct.PendingToolCall
+  alias Jido.AI.Reasoning.ReAct.{PendingToolCall, ToolSelection}
+  alias Jido.AI.ToolRegistry
   alias Jido.AI.Context, as: AIContext
 
   @status_values [:running, :awaiting_tools, :completed, :failed, :cancelled]
@@ -22,6 +23,7 @@ defmodule Jido.AI.Reasoning.ReAct.State do
               llm_response_model: Zoi.string() |> Zoi.nullish(),
               context: Zoi.any(),
               active_tools: Zoi.map() |> Zoi.nullish(),
+              active_tool_selection: Zoi.map() |> Zoi.nullish(),
               pending_tool_calls: Zoi.list(PendingToolCall.schema()) |> Zoi.default([]),
               pending_native_output: Zoi.map() |> Zoi.nullish(),
               usage: Zoi.map() |> Zoi.default(%{}),
@@ -89,6 +91,9 @@ defmodule Jido.AI.Reasoning.ReAct.State do
 
   @doc """
   Restores state from a minimal checkpoint map.
+
+  The runner resolves a saved catalog selection against the run configuration
+  before it resumes any pending calls.
   """
   @spec from_checkpoint_map(map()) :: {:ok, t()} | {:error, term()}
   def from_checkpoint_map(%{} = map) when is_map_key(map, :thread) or is_map_key(map, "thread") do
@@ -111,6 +116,7 @@ defmodule Jido.AI.Reasoning.ReAct.State do
         llm_response_model: Map.get(map, :llm_response_model, Map.get(map, "llm_response_model")),
         context: context,
         active_tools: Map.get(map, :active_tools, Map.get(map, "active_tools")),
+        active_tool_selection: Map.get(map, :active_tool_selection, Map.get(map, "active_tool_selection")),
         pending_tool_calls: restore_pending(Map.get(map, :pending_tool_calls, Map.get(map, "pending_tool_calls", []))),
         pending_native_output: Map.get(map, :pending_native_output, Map.get(map, "pending_native_output")),
         usage: Map.get(map, :usage, Map.get(map, "usage", %{})) || %{},
@@ -149,7 +155,6 @@ defmodule Jido.AI.Reasoning.ReAct.State do
       llm_response_id: state.llm_response_id,
       llm_response_model: state.llm_response_model,
       context: state.context,
-      active_tool_selection: checkpoint_selection(state.active_tools),
       pending_tool_calls:
         Enum.map(state.pending_tool_calls, &Map.drop(&1, [:__struct__, :action_module, "action_module"])),
       pending_native_output: state.pending_native_output,
@@ -164,12 +169,44 @@ defmodule Jido.AI.Reasoning.ReAct.State do
       prev_tool_signature: state.prev_tool_signature,
       seq: state.seq
     }
+    |> Map.merge(checkpoint_tools(state))
   end
 
-  defp checkpoint_selection(nil), do: nil
+  defp checkpoint_tools(%{active_tool_selection: %{} = selection}), do: %{active_tool_selection: selection}
+  defp checkpoint_tools(%{active_tools: nil}), do: %{active_tool_selection: nil}
 
-  defp checkpoint_selection(tools) do
-    %{names: Enum.sort(Map.keys(tools)), fingerprint: Jido.AI.ToolRegistry.fingerprint(tools)}
+  defp checkpoint_tools(%{active_tools: tools}) do
+    if ToolRegistry.catalog_tools?(tools) do
+      %{active_tool_selection: %{names: Enum.sort(Map.keys(tools)), fingerprint: ToolRegistry.fingerprint(tools)}}
+    else
+      # Keep the v2.5 representation for native Actions. A transformer can
+      # supply a module that is absent from the original configuration.
+      %{active_tools: tools}
+    end
+  end
+
+  @doc false
+  def resolve_tool_selection(%__MODULE__{active_tool_selection: %{} = selection} = state, config) do
+    names = Map.get(selection, :names, Map.get(selection, "names"))
+    fingerprint = Map.get(selection, :fingerprint, Map.get(selection, "fingerprint"))
+
+    with {:ok, selected} <- ToolRegistry.select(config.tools, names),
+         true <- ToolRegistry.fingerprint(selected) == fingerprint do
+      {:ok, %{state | active_tools: selected, active_tool_selection: nil}}
+    else
+      _ -> {:error, :token_config_mismatch}
+    end
+  end
+
+  def resolve_tool_selection(%__MODULE__{active_tools: nil} = state, _config), do: {:ok, state}
+
+  def resolve_tool_selection(%__MODULE__{active_tools: tools} = state, config) do
+    with true <- ToolSelection.permitted?(tools, config),
+         {:ok, ^tools} <- ToolRegistry.new(tools) do
+      {:ok, state}
+    else
+      _ -> {:error, :token_config_mismatch}
+    end
   end
 
   @doc """

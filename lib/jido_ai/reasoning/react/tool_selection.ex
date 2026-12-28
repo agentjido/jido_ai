@@ -34,6 +34,19 @@ defmodule Jido.AI.Reasoning.ReAct.ToolSelection do
   @spec normalize_input(tools_input()) :: {:ok, tools_map()} | {:error, term()}
   def normalize_input(tools), do: ToolRegistry.new(tools)
 
+  @doc false
+  def permitted?(selected, config) do
+    # A native transformer can supply Actions on an unrestricted run as in v2.5.
+    # A catalog or an explicit request restriction fixes the available bindings.
+    subset?(selected, config.tools) or
+      (not config.restrict_tools? and not is_nil(config.request_transformer) and
+         not ToolRegistry.catalog_tools?(config.tools) and not ToolRegistry.catalog_tools?(selected))
+  end
+
+  defp subset?(selected, available) do
+    Enum.all?(selected, fn {name, tool} -> ToolRegistry.fetch(available, name) === {:ok, tool} end)
+  end
+
   @doc """
   Filter a tool registry by allowed tool names.
   """

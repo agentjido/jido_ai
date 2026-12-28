@@ -127,8 +127,10 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
       end
 
     try do
-      state
-      |> run_loop(owner, ref, config, context)
+      case State.resolve_tool_selection(state, config) do
+        {:ok, resolved} -> run_loop(resolved, owner, ref, config, context)
+        {:error, reason} -> fail_run(state, owner, ref, config, reason, :checkpoint)
+      end
       |> finalize(owner, ref)
     catch
       {:cancelled, %State{} = current_state, reason} ->
@@ -459,7 +461,7 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
     with {:ok, request} <- maybe_transform_request(base_request, state, config, runtime_context),
          request <- maybe_apply_output_instructions(request, config.output),
          {:ok, messages} <- normalize_request_messages(request),
-         {:ok, tools} <- normalize_request_tools(request, config.tools),
+         {:ok, tools} <- normalize_request_tools(request, config),
          effective_model <- Map.get(request, :model, config.model),
          llm_opts <- maybe_put_previous_response_id(request.llm_opts, state, effective_model),
          llm_opts <- sync_tools_in_llm_opts(config, llm_opts, tools),
@@ -540,11 +542,11 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
   defp normalize_request_messages(%{messages: messages}) when is_list(messages), do: {:ok, messages}
   defp normalize_request_messages(_request), do: {:error, :invalid_request_messages}
 
-  defp normalize_request_tools(%{tools: tools}, tools), do: {:ok, tools}
+  defp normalize_request_tools(%{tools: tools}, %Config{tools: tools}), do: {:ok, tools}
 
-  defp normalize_request_tools(%{tools: tools}, available) do
+  defp normalize_request_tools(%{tools: tools}, config) do
     with {:ok, selected} <- ToolSelection.normalize_input(tools) do
-      if Enum.all?(selected, fn {name, tool} -> ToolRegistry.fetch(available, name) == {:ok, tool} end) do
+      if ToolSelection.permitted?(selected, config) do
         {:ok, selected}
       else
         {:error, {:invalid_request_tools, :not_a_subset}}

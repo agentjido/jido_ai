@@ -375,7 +375,7 @@ defmodule Jido.AI.Turn do
   are preserved. Calls without an ID leave the context unchanged; no ID is generated.
   Direct `execute/4` and `execute_module/4` calls do not infer identity from telemetry metadata.
   """
-  @spec run_tool_calls([term()], map(), run_opts()) :: {:ok, [tool_result()]}
+  @spec run_tool_calls([term()], map(), run_opts()) :: {:ok, [tool_result()]} | {:error, term()}
   def run_tool_calls(tool_calls, context, opts \\ []) when is_list(tool_calls) do
     with {:ok, tools} <- resolve_tools(context, opts) do
       timeout = normalize_timeout(Keyword.get(opts, :timeout))
@@ -588,12 +588,23 @@ defmodule Jido.AI.Turn do
       arguments: normalized_call_arguments(tool_call, arguments)
     }
 
-    if get_field(tool_call, :invalid_arguments?, false) == true or not valid_argument_object?(arguments),
+    if invalid_arguments?(tool_call) or not valid_argument_object?(arguments),
       do: Map.put(call, :invalid_arguments?, true),
       else: call
   end
 
   defp normalize_tool_call(other), do: other
+
+  # ReqLLM can substitute {} for invalid or lost stream fragments. The
+  # metadata is then the only way to distinguish that from a valid empty call.
+  defp invalid_arguments?(call) do
+    metadata = ReqLLM.ToolCall.metadata(call)
+
+    get_field(call, :invalid_arguments?) == true or
+      get_field(metadata, :invalid_arguments) == true or
+      get_field(metadata, :unparseable_arguments) == true or
+      match?({:args_lost, _}, get_field(metadata, :error))
+  end
 
   defp valid_argument_object?(arguments) when is_map(arguments), do: not is_struct(arguments)
 

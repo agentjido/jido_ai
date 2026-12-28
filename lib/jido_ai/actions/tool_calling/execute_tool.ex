@@ -96,6 +96,9 @@ defmodule Jido.AI.Actions.ToolCalling.ExecuteTool do
 
       {:ok, []} ->
         {:error, "Tool execution failed"}
+
+      {:error, _reason} = error ->
+        error
     end
   end
 

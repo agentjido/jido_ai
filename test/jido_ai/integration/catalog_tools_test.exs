@@ -74,6 +74,10 @@ defmodule Jido.AI.Integration.CatalogToolsTest do
     def transform_request(_request, _state, _config, _context), do: {:ok, %{tools: %{}}}
   end
 
+  defmodule AddNative do
+    def transform_request(_request, _state, _config, _context), do: {:ok, %{tools: [NativeAction]}}
+  end
+
   defmodule ReplaceEntry do
     def transform_request(%{tools: %{"inventory_lookup" => entry}}, _state, _config, _context) do
       {:ok, %{tools: %{"inventory_lookup" => %{entry | id: "replacement-id"}}}}
@@ -257,6 +261,42 @@ defmodule Jido.AI.Integration.CatalogToolsTest do
     refute_received {:dispatched, _, _, _, _}
   end
 
+  test "unrestricted native transformers can supply actions and resume their selections" do
+    script =
+      expect_react do
+        user("Count")
+        call("native_tool", %{"count" => 3})
+        answer("Counted")
+      end
+
+    config = Config.new(tools: [], request_transformer: AddNative, llm_opts: react_llm_opts(script))
+    result = ReAct.run("Count", config, context: %{test_pid: self()})
+    assert result.result == "Counted"
+    assert_received {:native, %{count: 3}, _}
+    assert {:ok, restored, _} = Token.decode_state(result.final_token, config)
+    assert restored.active_tools == %{"native_tool" => NativeAction}
+  end
+
+  test "a transformer cannot extend a catalog, an allowlist or a request override", ctx do
+    config =
+      Config.new(
+        tools: [ctx.inventory],
+        request_transformer: AddNative,
+        llm_opts: react_llm_opts(inventory_script("Count"))
+      )
+
+    assert %{result: {:invalid_request_tools, :not_a_subset}} = ReAct.run("Count", config)
+
+    {:ok, pid} = start_agent(ctx)
+
+    for restriction <- [[allowed_tools: []], [tools: []]] do
+      options = [request_transformer: AddNative] ++ restriction
+      assert {:ok, request} = ask_inventory(pid, "restricted", [test_pid: self()], options)
+      assert {:error, _} = CatalogAgent.await(request, timeout: 5_000)
+      refute_received {:native, _, _}
+    end
+  end
+
   test "concurrent registration rejects a collision without overwriting the winner", ctx do
     {:ok, pid} = start_agent(ctx)
     first = %{ctx.inventory | name: "shared_name"}
@@ -353,6 +393,37 @@ defmodule Jido.AI.Integration.CatalogToolsTest do
     changed = %{config | tools: Map.put(config.tools, "inventory_lookup", replacement)}
     assert {:error, :token_config_mismatch} = ReAct.continue(token, changed)
     assert {:error, :token_config_mismatch} = ReAct.continue(token, %{config | tools: %{}})
+  end
+
+  test "state maps preserve empty and partial selections and reject replaced entries", ctx do
+    config = Config.new(tools: [ctx.inventory, ctx.license], max_iterations: 1, tool_max_retries: 0)
+    pending = %ReAct.PendingToolCall{name: ctx.inventory.name, id: "stock", arguments: %{"sku" => "ABC"}}
+    state = %{State.new("Stock", nil) | status: :awaiting_tools, pending_tool_calls: [pending]}
+
+    for names <- [[], [ctx.license.name]] do
+      checkpoint = State.minimal_checkpoint_map(%{state | active_tools: Map.take(config.tools, names)})
+      assert {:ok, restored} = State.from_checkpoint_map(checkpoint)
+      events = ReAct.stream_from_state(restored, config, context: %{test_pid: self()}) |> Enum.to_list()
+
+      assert Enum.any?(
+               events,
+               &match?(%{kind: :tool_completed, data: %{result: {:error, %{type: :unknown_tool}, []}}}, &1)
+             )
+
+      refute_received {:dispatched, _, _, _, _}
+    end
+
+    checkpoint = State.minimal_checkpoint_map(%{state | active_tools: config.tools})
+    refute inspect(checkpoint) =~ "private-routing"
+    assert {:ok, restored} = State.from_checkpoint_map(checkpoint)
+    assert State.minimal_checkpoint_map(restored) == checkpoint
+    changed = put_in(config.tools[ctx.inventory.name], %{ctx.inventory | id: "replacement"})
+    events = ReAct.stream_from_state(restored, changed, context: %{test_pid: self()}) |> Enum.to_list()
+    assert Enum.any?(events, &match?(%{kind: :request_failed, data: %{error: :token_config_mismatch}}, &1))
+    refute_received {:dispatched, _, _, _, _}
+
+    ReAct.stream_from_state(restored, config, context: %{test_pid: self()}) |> Stream.run()
+    assert_received {:dispatched, _, %{"sku" => "ABC"}, %{tool_entry_id: @inventory_id}, _}
   end
 
   test "timeout and cancellation do not replay a dispatched call with retries disabled", ctx do

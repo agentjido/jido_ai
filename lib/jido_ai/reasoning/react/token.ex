@@ -6,7 +6,6 @@ defmodule Jido.AI.Reasoning.ReAct.Token do
   import Bitwise
 
   alias Jido.AI.Reasoning.ReAct.{Config, State}
-  alias Jido.AI.ToolRegistry
 
   @prefix "rt2."
   @issuer "jido_ai/react"
@@ -67,40 +66,11 @@ defmodule Jido.AI.Reasoning.ReAct.Token do
   @spec decode_state(String.t(), Config.t()) :: {:ok, State.t(), payload()} | {:error, term()}
   def decode_state(token, %Config{} = config) do
     with {:ok, payload} <- decode(token, config),
-         {:ok, tools} <- restore_tool_selection(payload.state, config.tools),
-         {:ok, state} <- payload.state |> Map.put(:active_tools, tools) |> State.from_checkpoint_map() do
+         {:ok, state} <- State.from_checkpoint_map(payload.state),
+         {:ok, state} <- State.resolve_tool_selection(state, config) do
       {:ok, state, payload}
     end
   end
-
-  defp restore_tool_selection(%{active_tool_selection: nil}, _tools), do: {:ok, nil}
-
-  defp restore_tool_selection(%{active_tool_selection: %{names: names, fingerprint: fingerprint}}, tools) do
-    with {:ok, selected} <- ToolRegistry.select(tools, names),
-         true <- ToolRegistry.fingerprint(selected) == fingerprint do
-      {:ok, selected}
-    else
-      _ -> {:error, :token_config_mismatch}
-    end
-  end
-
-  defp restore_tool_selection(%{active_tools: legacy}, tools) when is_map(legacy) do
-    with {:ok, selected} <- ToolRegistry.select(tools, Map.keys(legacy)),
-         true <- selected == legacy and not ToolRegistry.catalog_tools?(selected) do
-      {:ok, selected}
-    else
-      _ -> {:error, :token_config_mismatch}
-    end
-  end
-
-  defp restore_tool_selection(%{"active_tools" => legacy}, tools),
-    do: restore_tool_selection(%{active_tools: legacy}, tools)
-
-  defp restore_tool_selection(state, _tools)
-       when is_map_key(state, :active_tool_selection) or is_map_key(state, :active_tools),
-       do: {:error, :invalid_token_state}
-
-  defp restore_tool_selection(_state, _tools), do: {:ok, nil}
 
   @doc """
   Marks a checkpointed run as cancelled and returns a new signed token.

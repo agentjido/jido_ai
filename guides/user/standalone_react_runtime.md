@@ -187,15 +187,20 @@ The runtime `tools:` option accepts a list or name-keyed map of compiled Action
 modules and `Jido.Action.Catalog.Entry` values. [Tool Calling With Actions](tool_calling_with_actions.md#expose-catalog-entries-as-individual-tools)
 shows how to construct entries that share one implementation.
 
-Select grants before starting a run. A per-turn `transform_request/4` may
-narrow the supplied tools, including to an empty map. It cannot change which
-entry an existing tool name resolves to. Use a request-level `tools:` override
-to supply a different registry before the run starts.
+Select grants before starting a run. A per-turn `transform_request/4` can
+select a subset of the catalog, including an empty map. It cannot add entries
+or change which entry a tool name selects. The same rule applies when a request
+sets `allowed_tools:` or overrides the agent's `tools:`. If a transformer adds
+tools to a restricted request, move those tools into the request registry and
+select them by name in the transformer. Unrestricted runs that use only native
+Actions still permit transformers to supply native modules.
 
-Continuation tokens store selected tool names and fingerprints. Resume with
-the same trusted configuration; removing or replacing a catalog entry makes
-the previous token incompatible. Check current authorization again on every
-invocation, including after resume.
+Checkpoints store names and a fingerprint for selections that include catalog
+entries. Native-only selections retain the module map used in v2.5. Resume
+with the same trusted configuration. Removing or replacing a selected catalog
+entry prevents the pending call from running. Use signed continuation tokens
+for storage outside the application. Only load state maps from trusted sources.
+Check current authorization again on every invocation, including after resume.
 
 For external calls that can have side effects, set `tool_max_retries: 0`.
 Cancellation ends the ReAct request but may leave already-dispatched work
@@ -310,7 +315,7 @@ end
 Keep each tool's name and return one definition per input tool. The action
 execution registry stays unchanged. Select or remove actions through
 `transform_request/4` instead. Return `{:error, reason}` to stop the turn before
-sending a provider request. Existing transformers need no changes.
+sending a provider request.
 
 ## Deterministic ReAct Tests
 
