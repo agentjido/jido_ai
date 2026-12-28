@@ -1,7 +1,7 @@
 defmodule Jido.AI.CatalogToolsTest do
   use ExUnit.Case, async: true
 
-  alias Jido.AI.ToolAdapter
+  alias Jido.AI.{ToolAdapter, ToolRegistry}
   alias Jido.Action.Catalog.Entry
 
   defmodule SharedAction do
@@ -54,5 +54,44 @@ defmodule Jido.AI.CatalogToolsTest do
 
     assert {:error, {:invalid_catalog_tool, :invalid_input_schema}} =
              ToolAdapter.validate(%{entry | input_schema: %{"type" => "array"}})
+  end
+
+  test "registry separates entry names, validates selection, and fingerprints replacements", %{
+    entries: [inventory, license]
+  } do
+    assert {:ok, registry} = ToolRegistry.new([SharedAction, inventory, license])
+    assert {:ok, ^inventory} = ToolRegistry.fetch(registry, inventory.name)
+    assert {:ok, ^registry} = ToolRegistry.register(registry, license)
+    assert {:ok, %{}} = ToolRegistry.select(registry, [])
+    assert {:error, {:unknown_allowed_tools, ["missing"]}} = ToolRegistry.select(registry, ["missing"])
+    assert {:error, :tool_name_mismatch} = ToolRegistry.new(%{"another_name" => inventory})
+
+    replacement = %{license | id: "local:instance-43:license_check:1"}
+
+    assert {:error, {:tool_name_collision, "license_check"}} = ToolRegistry.register(registry, replacement)
+    assert {:ok, updated} = ToolRegistry.register(registry, replacement, replace: true)
+    assert ToolRegistry.fingerprint(registry) != ToolRegistry.fingerprint(updated)
+    assert {:ok, reordered} = ToolRegistry.new([license, inventory, SharedAction])
+    assert ToolRegistry.fingerprint(registry) == ToolRegistry.fingerprint(reordered)
+  end
+
+  test "direct registration preserves ordered compatibility projections", %{entries: [inventory, license]} do
+    agent = %Jido.Agent{state: %{}}
+    assert {:ok, agent} = Jido.AI.register_tool_direct(agent, SharedAction)
+    assert {:ok, agent} = Jido.AI.register_tool_direct(agent, inventory)
+    assert {:ok, agent} = Jido.AI.register_tool_direct(agent, license)
+    assert Jido.AI.list_tools(agent) == [license, inventory, SharedAction]
+    assert Jido.AI.has_tool?(agent, inventory.name)
+
+    replacement = %{inventory | id: "local:instance-43:inventory_lookup:1"}
+    assert {:error, {:tool_name_collision, "inventory_lookup"}} = Jido.AI.register_tool_direct(agent, replacement)
+    assert {:ok, agent} = Jido.AI.register_tool_direct(agent, replacement, replace: true)
+    assert {:ok, agent} = Jido.AI.unregister_tool_direct(agent, license.name)
+
+    assert %{actions_by_name: %{"inventory_lookup" => ^replacement}, reqllm_tools: definitions} =
+             Jido.AI.get_strategy_config(agent)
+
+    assert Enum.map(definitions, & &1.name) == [inventory.name, SharedAction.name()]
+    refute Jido.AI.has_tool?(agent, license.name)
   end
 end
