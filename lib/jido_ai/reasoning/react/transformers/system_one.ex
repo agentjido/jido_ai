@@ -66,6 +66,7 @@ defmodule Jido.AI.Reasoning.ReAct.Transformers.SystemOne do
   require Logger
 
   alias Jido.AI.Observe
+  alias Jido.AI.ToolAdapter
 
   @max_choice_tools 254
   @defaults [
@@ -379,11 +380,11 @@ defmodule Jido.AI.Reasoning.ReAct.Transformers.SystemOne do
 
   defp description(mod) when is_atom(mod) do
     if Code.ensure_loaded?(mod) and function_exported?(mod, :description, 0),
-      do: mod.description() || inspect(mod),
+      do: ToolAdapter.description(mod) || inspect(mod),
       else: inspect(mod)
   end
 
-  defp description(other), do: inspect(other)
+  defp description(tool), do: ToolAdapter.description(tool)
 
   defp role(%{role: r}), do: to_string(r)
   defp role(%{"role" => r}), do: to_string(r)

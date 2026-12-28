@@ -211,7 +211,8 @@ defmodule Jido.AI.Request do
     request_id = Keyword.get_lazy(opts, :request_id, &generate_id/0)
     stream_to = Keyword.get(opts, :stream_to)
 
-    with {:ok, query} <- Query.attach_file_references(query, opts),
+    with :ok <- validate_allowed_tools(allowed_tools),
+         {:ok, query} <- Query.attach_file_references(query, opts),
          {:ok, stream_to} <- RequestStream.normalize_sink(stream_to) do
       # Build payload with request_id for correlation.
       # Keep both query and prompt keys so all strategy start schemas can consume it.
@@ -668,6 +669,14 @@ defmodule Jido.AI.Request do
   end
 
   defp maybe_add_allowed_tools(payload, _), do: payload
+
+  defp validate_allowed_tools(nil), do: :ok
+
+  defp validate_allowed_tools(names) when is_list(names) do
+    if Enum.all?(names, &is_binary/1), do: :ok, else: {:error, :invalid_allowed_tools}
+  end
+
+  defp validate_allowed_tools(_), do: {:error, :invalid_allowed_tools}
 
   defp maybe_add_request_transformer(payload, nil), do: payload
 

@@ -665,7 +665,22 @@ defmodule Jido.AI.Turn do
   end
 
   @doc false
-  def clear_tool_entry_id(context) when is_map(context), do: Map.drop(context, [:tool_entry_id, "tool_entry_id"])
+  def clear_tool_entry_id(context) when is_map(context) do
+    context
+    |> Map.drop([:tool_entry_id, "tool_entry_id"])
+    |> clear_nested_entry_id(:tool_context)
+    |> clear_nested_entry_id("tool_context")
+  end
+
+  defp clear_nested_entry_id(context, key) do
+    case Map.fetch(context, key) do
+      {:ok, tool_context} when is_map(tool_context) ->
+        Map.put(context, key, Map.drop(tool_context, [:tool_entry_id, "tool_entry_id"]))
+
+      _ ->
+        context
+    end
+  end
 
   @doc false
   def invalid_tool_arguments(name) do

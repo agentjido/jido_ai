@@ -41,7 +41,7 @@ defmodule Jido.AI.Actions.ToolCalling.ListTools do
           |> Zoi.optional()
       })
 
-  alias Jido.AI.Validation
+  alias Jido.AI.{ToolAdapter, ToolRegistry, Validation}
 
   @doc """
   Executes the list tools action.
@@ -50,13 +50,11 @@ defmodule Jido.AI.Actions.ToolCalling.ListTools do
   def run(params, context) do
     context = normalize_context(context)
 
-    with {:ok, validated_params} <- validate_and_sanitize_params(params) do
-      # Get tools from context, state, or plugin state fallback.
-      tools_input = resolve_tools_input(context)
-      all_tools = normalize_tools_to_list(tools_input)
-
+    with {:ok, validated_params} <- validate_and_sanitize_params(params),
+         {:ok, registry} <- ToolRegistry.new(resolve_tools_input(context)) do
       tools =
-        all_tools
+        registry
+        |> Enum.sort_by(&elem(&1, 0))
         |> filter_sensitive_tools(validated_params[:include_sensitive])
         |> filter_by_allowlist(validated_params[:allowed_tools])
         |> filter_by_name(validated_params[:filter])
@@ -71,16 +69,6 @@ defmodule Jido.AI.Actions.ToolCalling.ListTools do
        }}
     end
   end
-
-  defp normalize_tools_to_list(tools) when is_map(tools) do
-    Enum.map(tools, fn {name, module} -> {name, module} end)
-  end
-
-  defp normalize_tools_to_list(tools) when is_list(tools) do
-    Enum.map(tools, fn module -> {module.name(), module} end)
-  end
-
-  defp normalize_tools_to_list(_), do: []
 
   defp resolve_tools_input(context) do
     first_present([
@@ -178,19 +166,19 @@ defmodule Jido.AI.Actions.ToolCalling.ListTools do
   end
 
   defp format_tools(tools, include_schema) do
-    Enum.map(tools, fn {name, module} ->
-      base = %{name: name}
+    Enum.map(tools, fn {name, tool} ->
+      base = if is_atom(tool), do: %{name: name}, else: %{name: name, description: ToolAdapter.description(tool)}
 
       if include_schema do
-        Map.put(base, :schema, extract_schema(module))
+        Map.put(base, :schema, extract_schema(tool))
       else
         base
       end
     end)
   end
 
-  defp extract_schema(module) do
-    case module.schema() do
+  defp extract_schema(module) when is_atom(module) do
+    case ToolAdapter.input_schema(module) do
       schema when is_list(schema) ->
         format_schema_list(schema)
 
@@ -203,6 +191,8 @@ defmodule Jido.AI.Actions.ToolCalling.ListTools do
   rescue
     _ -> nil
   end
+
+  defp extract_schema(tool), do: ToolAdapter.parameter_schema(tool)
 
   defp format_schema_list(schema) when is_list(schema) do
     Enum.map(schema, fn {key, opts} ->

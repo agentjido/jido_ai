@@ -92,8 +92,14 @@ defmodule Jido.AI.Reasoning.ReAct.Actions.Helpers do
     override_tools = params[:tools]
 
     allowed_tools =
-      params[:allowed_tools] || context[:allowed_tools] ||
-        get_in(context, [:plugin_state, :tool_calling, :allowed_tools])
+      Enum.find(
+        [
+          params[:allowed_tools],
+          context[:allowed_tools],
+          get_in(context, [:plugin_state, :tool_calling, :allowed_tools])
+        ],
+        &(not is_nil(&1))
+      )
 
     case ToolSelection.resolve(normalize_base_tools!(base_tools), override_tools, allowed_tools) do
       {:ok, tools} ->
@@ -108,8 +114,8 @@ defmodule Jido.AI.Reasoning.ReAct.Actions.Helpers do
       {:error, {:unknown_allowed_tools, unknown}} ->
         raise ArgumentError, "unknown ReAct allowed_tools: #{Enum.join(unknown, ", ")}"
 
-      {:error, {:invalid_action, module, reason}} ->
-        raise ArgumentError, "invalid ReAct tool #{inspect(module)}: #{inspect(reason)}"
+      {:error, reason} ->
+        raise ArgumentError, "invalid ReAct tool registry: #{inspect(reason)}"
     end
   end
 

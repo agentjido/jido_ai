@@ -655,7 +655,11 @@ defmodule Jido.AI.Reasoning.ReAct.Strategy do
       {agent, [directive]}
     else
       run_tool_context = Map.get(state, :run_tool_context, %{})
-      effective_tool_context = Map.merge(config[:base_tool_context] || %{}, run_tool_context)
+
+      effective_tool_context =
+        Map.merge(config[:base_tool_context] || %{}, run_tool_context)
+        |> Turn.clear_tool_entry_id()
+
       run_req_http_options = Map.get(state, :run_req_http_options, [])
       base_req_http_options = normalize_req_http_options(config[:base_req_http_options])
       effective_req_http_options = base_req_http_options ++ run_req_http_options
@@ -663,7 +667,12 @@ defmodule Jido.AI.Reasoning.ReAct.Strategy do
       provider_opt_keys_by_string = config[:provider_opt_keys_by_string] || %{}
       base_llm_opts = normalize_llm_opts(config[:base_llm_opts], provider_opt_keys_by_string)
       effective_llm_opts = Keyword.merge(base_llm_opts, run_llm_opts)
-      state_snapshot = normalize_map_opt(Map.get(agent, :state, %{}))
+
+      state_snapshot =
+        agent.state
+        |> normalize_map_opt()
+        |> Jido.AI.Checkpoint.without_catalog_tools()
+
       state = PendingInput.stop(state)
 
       with {:ok, effective_tools} <- resolve_request_tools(config, params),
@@ -2486,6 +2495,9 @@ defmodule Jido.AI.Reasoning.ReAct.Strategy do
 
       {:error, {:invalid_action, module, reason}} ->
         {:error, :invalid_tools, "Invalid tool #{inspect(module)}: #{inspect(reason)}"}
+
+      {:error, _reason} ->
+        {:error, :invalid_tools, "Invalid tools override for this request"}
     end
   end
 

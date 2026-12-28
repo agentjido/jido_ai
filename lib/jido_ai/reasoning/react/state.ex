@@ -21,7 +21,7 @@ defmodule Jido.AI.Reasoning.ReAct.State do
               llm_response_id: Zoi.string() |> Zoi.nullish(),
               llm_response_model: Zoi.string() |> Zoi.nullish(),
               context: Zoi.any(),
-              active_tools: Zoi.map() |> Zoi.default(%{}),
+              active_tools: Zoi.map() |> Zoi.nullish(),
               pending_tool_calls: Zoi.list(PendingToolCall.schema()) |> Zoi.default([]),
               pending_native_output: Zoi.map() |> Zoi.nullish(),
               usage: Zoi.map() |> Zoi.default(%{}),
@@ -71,7 +71,7 @@ defmodule Jido.AI.Reasoning.ReAct.State do
       llm_response_id: nil,
       llm_response_model: nil,
       context: context,
-      active_tools: %{},
+      active_tools: nil,
       pending_tool_calls: [],
       pending_native_output: nil,
       usage: %{},
@@ -110,7 +110,7 @@ defmodule Jido.AI.Reasoning.ReAct.State do
         llm_response_id: Map.get(map, :llm_response_id, Map.get(map, "llm_response_id")),
         llm_response_model: Map.get(map, :llm_response_model, Map.get(map, "llm_response_model")),
         context: context,
-        active_tools: Map.get(map, :active_tools, Map.get(map, "active_tools", %{})) || %{},
+        active_tools: Map.get(map, :active_tools, Map.get(map, "active_tools")),
         pending_tool_calls: restore_pending(Map.get(map, :pending_tool_calls, Map.get(map, "pending_tool_calls", []))),
         pending_native_output: Map.get(map, :pending_native_output, Map.get(map, "pending_native_output")),
         usage: Map.get(map, :usage, Map.get(map, "usage", %{})) || %{},
@@ -149,8 +149,9 @@ defmodule Jido.AI.Reasoning.ReAct.State do
       llm_response_id: state.llm_response_id,
       llm_response_model: state.llm_response_model,
       context: state.context,
-      active_tools: state.active_tools,
-      pending_tool_calls: state.pending_tool_calls,
+      active_tool_selection: checkpoint_selection(state.active_tools),
+      pending_tool_calls:
+        Enum.map(state.pending_tool_calls, &Map.drop(&1, [:__struct__, :action_module, "action_module"])),
       pending_native_output: state.pending_native_output,
       usage: state.usage,
       output: state.output,
@@ -163,6 +164,12 @@ defmodule Jido.AI.Reasoning.ReAct.State do
       prev_tool_signature: state.prev_tool_signature,
       seq: state.seq
     }
+  end
+
+  defp checkpoint_selection(nil), do: nil
+
+  defp checkpoint_selection(tools) do
+    %{names: Enum.sort(Map.keys(tools)), fingerprint: Jido.AI.ToolRegistry.fingerprint(tools)}
   end
 
   @doc """

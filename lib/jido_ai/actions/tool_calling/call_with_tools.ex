@@ -62,7 +62,7 @@ defmodule Jido.AI.Actions.ToolCalling.CallWithTools do
           |> Zoi.default(10)
       })
 
-  alias Jido.AI.{ToolAdapter, Turn, Usage, Validation}
+  alias Jido.AI.{ToolRegistry, Turn, Usage, Validation}
   alias ReqLLM.Context
 
   @doc """
@@ -75,8 +75,8 @@ defmodule Jido.AI.Actions.ToolCalling.CallWithTools do
     with {:ok, validated_params} <- validate_and_sanitize_params(params),
          {:ok, model} <- resolve_model(validated_params[:model]),
          {:ok, llm_context} <- build_messages(validated_params[:prompt], validated_params[:system_prompt]),
-         tools = get_tools(validated_params[:tools], context),
-         execution_tools = resolve_execution_tools(validated_params[:tools], context),
+         {:ok, execution_tools} <- resolve_execution_tools(validated_params[:tools], context),
+         tools = ToolRegistry.definitions(execution_tools),
          opts = build_opts(validated_params),
          {:ok, response} <-
            ReqLLM.Generation.generate_text(model, llm_context.messages, Keyword.put(opts, :tools, tools)) do
@@ -116,43 +116,11 @@ defmodule Jido.AI.Actions.ToolCalling.CallWithTools do
     Context.normalize(prompt, system_prompt: system_prompt)
   end
 
-  defp get_tools(nil, context) do
-    tools_input = resolve_tools_input(context)
-    convert_to_reqllm_tools(tools_input)
-  end
-
-  defp get_tools(tool_names, context) when is_list(tool_names) do
-    all_tools = get_tools(nil, context)
-
-    Enum.filter(all_tools, fn tool ->
-      get_tool_name(tool) in tool_names
-    end)
-  end
-
   defp resolve_execution_tools(tool_names, context) do
-    all_tools =
-      context
-      |> resolve_tools_input()
-      |> ToolAdapter.to_action_map()
-
-    case tool_names do
-      names when is_list(names) -> Map.take(all_tools, names)
-      _ -> all_tools
+    with {:ok, tools} <- ToolRegistry.new(resolve_tools_input(context)) do
+      {:ok, if(is_list(tool_names), do: Map.take(tools, tool_names), else: tools)}
     end
   end
-
-  defp convert_to_reqllm_tools(tools) when is_list(tools) do
-    Enum.map(tools, &ToolAdapter.from_action/1)
-  end
-
-  defp convert_to_reqllm_tools(tools) when is_map(tools) do
-    tools |> Map.values() |> convert_to_reqllm_tools()
-  end
-
-  defp convert_to_reqllm_tools(_), do: []
-
-  defp get_tool_name(%{name: name}), do: name
-  defp get_tool_name(_), do: nil
 
   defp build_opts(params) do
     opts = [

@@ -120,7 +120,7 @@ defmodule Jido.AI.ToolRegistry do
 
   @doc false
   def from_config(%{actions_by_name: registry}) when is_map(registry), do: registry
-  def from_config(config), do: Map.new(Map.get(config, :tools, []), &{ToolAdapter.name(&1), &1})
+  def from_config(config), do: Map.new(List.wrap(config[:tools]), &{ToolAdapter.name(&1), &1})
 
   @doc false
   def initialize(tools) do
@@ -136,7 +136,7 @@ defmodule Jido.AI.ToolRegistry do
     with {:ok, updated} <- register(registry, tool, opts) do
       names = ordered_names(config)
       name = ToolAdapter.name(tool)
-      names = if updated == registry or Map.has_key?(registry, name), do: names, else: [name | names]
+      names = if is_atom(tool) or not Map.has_key?(registry, name), do: [name | names], else: names
       {:ok, Map.merge(config, project(updated, names))}
     end
   end
@@ -160,7 +160,7 @@ defmodule Jido.AI.ToolRegistry do
   end
 
   @doc false
-  def ordered_names(config), do: Enum.map(Map.get(config, :tools, []), &ToolAdapter.name/1)
+  def ordered_names(config), do: Enum.map(List.wrap(config[:tools]), &ToolAdapter.name/1)
 
   defp definition({name, tool}), do: ToolAdapter.from_action(tool, name: name)
 
