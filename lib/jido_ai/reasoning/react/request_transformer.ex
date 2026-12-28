@@ -19,7 +19,10 @@ defmodule Jido.AI.Reasoning.ReAct.RequestTransformer do
 
   For normal ReAct turns, the runtime regenerates `llm_opts[:tools]` from the
   returned `tools` field so the exposed LLM tools and execution registry stay
-  aligned. To change the generated definitions, implement the optional
+  aligned. For a catalog, a request-level tool override or an allowlist, return
+  a subset of the supplied tools with the same bindings. On an unrestricted
+  run with only native Actions, a transformer can still supply native modules.
+  To change the generated definitions, implement the optional
   `transform_tool_definitions/4` callback. It runs after tool selection and
   regeneration, before ReqLLM encodes the provider request, for both streaming
   and non-streaming turns.

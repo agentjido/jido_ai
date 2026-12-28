@@ -83,7 +83,9 @@ defmodule Jido.AI do
   alias Jido.AI.ModelAliases
   alias Jido.AI.Reasoning.ReAct
   alias Jido.AI.ToolAdapter
+  alias Jido.AI.ToolRegistry
   alias Jido.AI.Turn
+  alias Jido.Action.Catalog.Entry
   alias ReqLLM.Context
 
   @type model_alias ::
@@ -335,12 +337,16 @@ defmodule Jido.AI do
   @doc """
   Registers a tool module with a running agent.
 
-  The tool must implement the `Jido.Action` behaviour (have `name/0`, `schema/0`, and `run/2`).
+  Pass a compiled Action module or a trusted `Jido.Action.Catalog.Entry`.
+  Catalog entries keep their model-facing names even when they share an Action
+  module. The Action receives the selected entry's ID as `context.tool_entry_id`.
 
   ## Options
 
     * `:timeout` - Call timeout in milliseconds (default: 5000)
-    * `:validate` - Validate tool implements required callbacks (default: true)
+    * `:validate` - Validate native modules before sending the signal (default: true).
+      Catalog entries are always validated.
+    * `:replace` - Replace a different tool with the same name (default: false).
 
   ## Examples
 
@@ -348,15 +354,11 @@ defmodule Jido.AI do
       {:error, :not_a_tool} = Jido.AI.register_tool(agent_pid, NotATool)
 
   """
-  @spec register_tool(GenServer.server(), module(), keyword()) ::
+  @spec register_tool(GenServer.server(), ToolAdapter.tool(), keyword()) ::
           {:ok, Jido.Agent.t()} | {:error, term()}
-  def register_tool(agent_server, tool_module, opts \\ []) when is_atom(tool_module) do
-    if Keyword.get(opts, :validate, true) do
-      with :ok <- validate_tool_module(tool_module) do
-        do_register_tool(agent_server, tool_module, opts)
-      end
-    else
-      do_register_tool(agent_server, tool_module, opts)
+  def register_tool(agent_server, tool, opts \\ []) do
+    with :ok <- validate_registration(tool, opts) do
+      do_register_tool(agent_server, tool, opts)
     end
   end
 
@@ -429,6 +431,10 @@ defmodule Jido.AI do
   @doc """
   Lists all currently registered tools for an agent.
 
+  Returns native Action modules and catalog entries, with new registrations
+  prepended to the list.
+  `Jido.AI.ToolAdapter.name/1` accepts either representation.
+
   Can be called with either an agent struct or an agent server (PID/name).
 
   ## Examples
@@ -441,7 +447,7 @@ defmodule Jido.AI do
 
   """
   @spec list_tools(Jido.Agent.t() | GenServer.server()) ::
-          [module()] | {:ok, [module()]} | {:error, term()}
+          [ToolAdapter.tool()] | {:ok, [ToolAdapter.tool()]} | {:error, term()}
   def list_tools(%Jido.Agent{} = agent) do
     list_tools_from_agent(agent)
   end
@@ -471,12 +477,12 @@ defmodule Jido.AI do
           boolean() | {:ok, boolean()} | {:error, term()}
   def has_tool?(%Jido.Agent{} = agent, tool_name) when is_binary(tool_name) do
     tools = list_tools(agent)
-    Enum.any?(tools, fn mod -> mod.name() == tool_name end)
+    Enum.any?(tools, &(ToolAdapter.name(&1) == tool_name))
   end
 
   def has_tool?(agent_server, tool_name) when is_binary(tool_name) do
     case list_tools(agent_server) do
-      {:ok, tools} -> {:ok, Enum.any?(tools, fn mod -> mod.name() == tool_name end)}
+      {:ok, tools} -> {:ok, Enum.any?(tools, &(ToolAdapter.name(&1) == tool_name))}
       {:error, _} = error -> error
     end
   end
@@ -499,18 +505,17 @@ defmodule Jido.AI do
 
   ## Options
 
-    * `:validate` - Validate tool implements required callbacks (default: true)
+    * `:validate` - Validate native modules before registration (default: true).
+      Catalog entries are always validated.
+    * `:replace` - Replace a different tool with the same name (default: false).
   """
-  @spec register_tool_direct(Jido.Agent.t(), module(), keyword()) ::
+  @spec register_tool_direct(Jido.Agent.t(), ToolAdapter.tool(), keyword()) ::
           {:ok, Jido.Agent.t()} | {:error, term()}
-  def register_tool_direct(%Jido.Agent{} = agent, tool_module, opts \\ [])
-      when is_atom(tool_module) do
-    if Keyword.get(opts, :validate, true) do
-      with :ok <- validate_tool_module(tool_module) do
-        {:ok, add_tool_to_agent(agent, tool_module)}
-      end
-    else
-      {:ok, add_tool_to_agent(agent, tool_module)}
+  def register_tool_direct(%Jido.Agent{} = agent, tool, opts \\ []) do
+    with :ok <- validate_registration(tool, opts),
+         :ok <- validate_tool_strategy(agent, tool),
+         {:ok, config} <- ToolRegistry.register_config(get_strategy_config(agent), tool, opts) do
+      {:ok, put_tool_config(agent, config)}
     end
   end
 
@@ -522,7 +527,8 @@ defmodule Jido.AI do
   """
   @spec unregister_tool_direct(Jido.Agent.t(), String.t()) :: {:ok, Jido.Agent.t()}
   def unregister_tool_direct(%Jido.Agent{} = agent, tool_name) when is_binary(tool_name) do
-    {:ok, remove_tool_from_agent(agent, tool_name)}
+    config = ToolRegistry.unregister_config(get_strategy_config(agent), tool_name)
+    {:ok, put_tool_config(agent, config)}
   end
 
   @doc """
@@ -622,48 +628,48 @@ defmodule Jido.AI do
     end
   end
 
-  defp add_tool_to_agent(%Jido.Agent{} = agent, tool_module) do
-    update_agent_tools(agent, fn tools ->
-      [tool_module | tools] |> Enum.uniq()
-    end)
-  end
-
-  defp remove_tool_from_agent(%Jido.Agent{} = agent, tool_name) do
-    update_agent_tools(agent, fn tools ->
-      Enum.reject(tools, fn module -> module.name() == tool_name end)
-    end)
-  end
-
-  defp update_agent_tools(%Jido.Agent{} = agent, update_fun) when is_function(update_fun, 1) do
-    StratState.update(agent, fn strat_state ->
-      config = Map.get(strat_state, :config, %{})
-      tools = config |> Map.get(:tools, []) |> List.wrap() |> update_fun.()
-      actions_by_name = Map.new(tools, &{&1.name(), &1})
-      reqllm_tools = ToolAdapter.from_actions(tools)
-
-      updated_config =
-        config
-        |> Map.put(:tools, tools)
-        |> Map.put(:actions_by_name, actions_by_name)
-        |> Map.put(:reqllm_tools, reqllm_tools)
-
-      Map.put(strat_state, :config, updated_config)
-    end)
-  end
+  defp put_tool_config(agent, config), do: StratState.update(agent, &Map.put(&1, :config, config))
 
   # Private helpers for tool management
-
-  defp do_register_tool(agent_server, tool_module, opts) do
+  defp do_register_tool(agent_server, tool, opts) do
     timeout = Keyword.get(opts, :timeout, 5000)
+    payload = if is_atom(tool), do: %{tool_module: tool}, else: %{tool_entry: tool}
+    payload = if Keyword.get(opts, :replace) == true, do: Map.put(payload, :replace, true), else: payload
 
-    signal =
-      Jido.Signal.new!("ai.react.register_tool", %{tool_module: tool_module}, source: "/jido/ai")
+    signal = Jido.Signal.new!("ai.react.register_tool", payload, source: "/jido/ai")
 
     case Jido.AgentServer.call(agent_server, signal, timeout) do
+      {:ok, %Jido.Agent{} = agent} -> verify_registered_tool(agent, tool)
       {:ok, agent} -> {:ok, agent}
       {:error, _} = error -> error
     end
   end
+
+  defp verify_registered_tool(agent, tool) do
+    name = ToolAdapter.name(tool)
+
+    case agent |> get_strategy_config() |> ToolRegistry.from_config() |> ToolRegistry.fetch(name) do
+      {:ok, ^tool} -> {:ok, agent}
+      {:ok, _} -> {:error, {:tool_name_collision, name}}
+      :error -> {:error, :tool_not_registered}
+    end
+  end
+
+  defp validate_registration(module, opts) when is_atom(module) do
+    if Keyword.get(opts, :validate, true), do: validate_tool_module(module), else: :ok
+  end
+
+  defp validate_registration(tool, _opts), do: ToolAdapter.validate(tool)
+
+  defp validate_tool_strategy(%Jido.Agent{agent_module: module}, %Entry{}) when not is_nil(module) do
+    if function_exported?(module, :strategy, 0) and module.strategy() != ReAct.Strategy do
+      {:error, :catalog_tools_unsupported}
+    else
+      :ok
+    end
+  end
+
+  defp validate_tool_strategy(_agent, _tool), do: :ok
 
   defp validate_tool_module(module) do
     cond do

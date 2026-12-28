@@ -11,6 +11,7 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
   alias Jido.AI.Query
   alias Jido.AI.Actions.Skill.LoadSkill
   alias Jido.AI.Reasoning.ReAct.{Config, PendingToolCall, State, Token, ToolSelection}
+  alias Jido.AI.{ToolAdapter, ToolRegistry}
   alias Jido.AI.Runtime.Event
   alias Jido.AI.Test.ReActScript
   alias Jido.AI.Effects
@@ -126,8 +127,10 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
       end
 
     try do
-      state
-      |> run_loop(owner, ref, config, context)
+      case State.resolve_tool_selection(state, config) do
+        {:ok, resolved} -> run_loop(resolved, owner, ref, config, context)
+        {:error, reason} -> fail_run(state, owner, ref, config, reason, :checkpoint)
+      end
       |> finalize(owner, ref)
     catch
       {:cancelled, %State{} = current_state, reason} ->
@@ -458,7 +461,7 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
     with {:ok, request} <- maybe_transform_request(base_request, state, config, runtime_context),
          request <- maybe_apply_output_instructions(request, config.output),
          {:ok, messages} <- normalize_request_messages(request),
-         {:ok, tools} <- normalize_request_tools(request),
+         {:ok, tools} <- normalize_request_tools(request, config),
          effective_model <- Map.get(request, :model, config.model),
          llm_opts <- maybe_put_previous_response_id(request.llm_opts, state, effective_model),
          llm_opts <- sync_tools_in_llm_opts(config, llm_opts, tools),
@@ -539,14 +542,21 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
   defp normalize_request_messages(%{messages: messages}) when is_list(messages), do: {:ok, messages}
   defp normalize_request_messages(_request), do: {:error, :invalid_request_messages}
 
-  defp normalize_request_tools(%{tools: tools}) do
-    case ToolSelection.normalize_input(tools) do
-      {:ok, action_map} -> {:ok, action_map}
+  defp normalize_request_tools(%{tools: tools}, %Config{tools: tools}), do: {:ok, tools}
+
+  defp normalize_request_tools(%{tools: tools}, config) do
+    with {:ok, selected} <- ToolSelection.normalize_input(tools) do
+      if ToolSelection.permitted?(selected, config) do
+        {:ok, selected}
+      else
+        {:error, {:invalid_request_tools, :not_a_subset}}
+      end
+    else
       {:error, reason} -> {:error, {:invalid_request_tools, reason}}
     end
   end
 
-  defp normalize_request_tools(_request), do: {:error, :invalid_request_tools}
+  defp normalize_request_tools(_request, _available), do: {:error, :invalid_request_tools}
 
   defp sync_tools_in_llm_opts(%Config{} = config, llm_opts, tools) when is_list(llm_opts) and is_map(tools) do
     reqllm_tools = Config.reqllm_tools(%{config | tools: tools})
@@ -827,12 +837,7 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
 
   defp run_tool_round(%State{} = state, owner, ref, %Config{} = config, context, tool_calls)
        when is_list(tool_calls) do
-    effective_tools =
-      case state.active_tools do
-        %{} = tools when map_size(tools) > 0 -> tools
-        _ -> config.tools
-      end
-
+    effective_tools = state.active_tools || config.tools
     tool_config = %{config | tools: effective_tools}
     agent_module = Map.get(context, :agent_module)
 
@@ -954,40 +959,36 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
 
   defp prepare_tool_calls(tool_calls, agent_module, context, tools) do
     Enum.reduce_while(tool_calls, {:ok, []}, fn tool_call, {:ok, acc} ->
-      pending_call = PendingToolCall.from_tool_call(tool_call)
-      action_module = Map.get(tools, pending_call.name)
+      pending_call = %{PendingToolCall.from_tool_call(tool_call) | action_module: nil}
 
-      case is_atom(action_module) and not is_nil(action_module) do
-        true ->
-          resolved_call = %{
-            id: pending_call.id,
-            name: pending_call.name,
-            arguments: pending_call.arguments,
-            action_module: action_module
-          }
-
-          case ToolInterceptor.before_tool_call(agent_module, resolved_call, context) do
-            {:ok, transformed_call} ->
-              {:cont, {:ok, [PendingToolCall.from_tool_call(transformed_call) | acc]}}
-
-            {:reject, error} ->
-              rejected = %{pending_call | status: :rejected, result: {:error, error, []}}
-              {:cont, {:ok, [rejected | acc]}}
-
-            {:error, reason} ->
-              {:halt, {:error, reason}}
-
-            {:interrupt, interrupt} ->
-              {:halt, {:interrupt, interrupt}}
-          end
-
-        false ->
-          {:cont, {:ok, [pending_call | acc]}}
+      case prepare_tool_call(pending_call, tool_call, agent_module, context, tools) do
+        {:ok, call} -> {:cont, {:ok, [call | acc]}}
+        other -> {:halt, other}
       end
     end)
     |> case do
       {:ok, calls} -> {:ok, Enum.reverse(calls)}
       other -> other
+    end
+  end
+
+  defp prepare_tool_call(pending, tool_call, agent_module, context, tools) do
+    case ToolRegistry.fetch(tools, pending.name) do
+      {:ok, tool} ->
+        if not is_atom(tool) and tool_call_field(tool_call, :invalid_arguments?, false) == true do
+          {:ok, %{pending | status: :rejected, result: Turn.invalid_tool_arguments(pending.name)}}
+        else
+          resolved = tool_call_from_pending(%{pending | action_module: ToolAdapter.action_module(tool)})
+
+          case ToolInterceptor.before_tool_call(agent_module, resolved, context) do
+            {:ok, transformed} -> {:ok, PendingToolCall.from_tool_call(transformed)}
+            {:reject, error} -> {:ok, %{pending | status: :rejected, result: {:error, error, []}}}
+            other -> other
+          end
+        end
+
+      :error ->
+        {:ok, pending}
     end
   end
 
@@ -1111,6 +1112,7 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
 
   defp build_runtime_context(context, %State{} = state, %Config{} = config) when is_map(context) do
     context
+    |> Turn.clear_tool_entry_id()
     |> Map.put_new(:request_id, state.request_id)
     |> Map.put_new(:run_id, state.run_id)
     |> Map.put_new(:effect_policy, config.effect_policy)
@@ -1215,19 +1217,18 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
   end
 
   defp execute_tool_with_retries(%PendingToolCall{} = pending_call, %Config{} = config, context) do
-    module = pending_call.action_module || Map.get(config.tools, pending_call.name)
     context = if pending_call.id != "", do: Map.put(context, :tool_call_id, pending_call.id), else: context
 
-    case is_atom(module) and function_exported?(module, :name, 0) and function_exported?(module, :run, 2) do
-      true ->
-        do_execute_tool_with_retries(pending_call, module, config, context, 1)
+    case ToolRegistry.fetch(config.tools, pending_call.name) do
+      {:ok, tool} ->
+        do_execute_tool_with_retries(pending_call, tool, config, context, 1)
 
-      _ ->
+      :error ->
         {pending_call, {:error, %{type: :unknown_tool, message: "Tool '#{pending_call.name}' not found"}, []}, 1, 0}
     end
   end
 
-  defp do_execute_tool_with_retries(%PendingToolCall{} = pending_call, module, %Config{} = config, context, attempt) do
+  defp do_execute_tool_with_retries(%PendingToolCall{} = pending_call, tool, %Config{} = config, context, attempt) do
     start_ms = System.monotonic_time(:millisecond)
     timeout_ms = normalize_timeout(config.tool_exec[:timeout_ms])
 
@@ -1238,7 +1239,7 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
     }
 
     result =
-      safe_execute_module(module, pending_call.arguments, context,
+      safe_execute_tool(pending_call, tool, context,
         timeout: timeout_ms,
         max_retries: 0,
         telemetry_metadata: telemetry_metadata
@@ -1255,7 +1256,7 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
           _ -> :ok
         end
 
-        do_execute_tool_with_retries(pending_call, module, config, context, attempt + 1)
+        do_execute_tool_with_retries(pending_call, tool, config, context, attempt + 1)
 
       _ ->
         {pending_call, result, attempt, duration_ms}
@@ -1396,8 +1397,7 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
     base_request = Output.repair_request(raw, reason, base_context)
 
     with {:ok, request} <- maybe_transform_request(base_request, state, config, runtime_context),
-         {:ok, messages} <- normalize_request_messages(request),
-         {:ok, _tools} <- normalize_request_tools(request) do
+         {:ok, messages} <- normalize_request_messages(request) do
       context =
         base_context
         |> Map.put(:model, Map.get(request, :model, config.model))
@@ -2164,8 +2164,8 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
   defp stream_cancel_fun(%{cancel: cancel_fun}) when is_function(cancel_fun, 0), do: cancel_fun
   defp stream_cancel_fun(_stream_response), do: nil
 
-  defp safe_execute_module(module, params, context, opts) do
-    Turn.execute_module(module, params, context, opts)
+  defp safe_execute_tool(call, tool, context, opts) do
+    Turn.execute_tool(call.name, tool, call.arguments, context, opts)
   rescue
     error ->
       {:error, %{type: :exception, error: Exception.message(error), exception_type: error.__struct__}, []}

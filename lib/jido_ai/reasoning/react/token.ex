@@ -66,7 +66,8 @@ defmodule Jido.AI.Reasoning.ReAct.Token do
   @spec decode_state(String.t(), Config.t()) :: {:ok, State.t(), payload()} | {:error, term()}
   def decode_state(token, %Config{} = config) do
     with {:ok, payload} <- decode(token, config),
-         {:ok, state} <- State.from_checkpoint_map(payload.state) do
+         {:ok, state} <- State.from_checkpoint_map(payload.state),
+         {:ok, state} <- State.resolve_tool_selection(state, config) do
       {:ok, state, payload}
     end
   end

@@ -1047,12 +1047,26 @@ defmodule Jido.AI.Reasoning.TreeOfThoughts.Strategy do
   defp resolve_model_spec(model), do: Jido.AI.resolve_model(model)
 
   defp normalize_tools_modules(modules) when is_list(modules) do
+    if Enum.any?(modules, &match?(%Jido.Action.Catalog.Entry{}, &1)) do
+      raise ArgumentError, "Tree of Thoughts tools must be Action modules; catalog tools are not supported"
+    end
+
     modules
     |> Enum.filter(&is_atom/1)
     |> Enum.uniq()
   end
 
   defp normalize_tools_modules(module) when is_atom(module), do: [module]
+  defp normalize_tools_modules(%Jido.Action.Catalog.Entry{} = entry), do: normalize_tools_modules([entry])
+
+  defp normalize_tools_modules(tools) when is_map(tools) do
+    if Enum.any?(tools, fn {_name, tool} -> match?(%Jido.Action.Catalog.Entry{}, tool) end) do
+      raise ArgumentError, "Tree of Thoughts tools must be Action modules; catalog tools are not supported"
+    end
+
+    []
+  end
+
   defp normalize_tools_modules(_), do: []
 
   defp normalize_map_opt(%{} = value), do: value

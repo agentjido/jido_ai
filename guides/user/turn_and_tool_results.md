@@ -206,6 +206,22 @@ Use `execute_module/4` when you have the module reference directly:
 
 Both functions normalize parameters against the action schema automatically, so string-keyed maps from LLM JSON output work without manual conversion.
 
+For a `Jido.Action.Catalog.Entry`, use named execution to retain the selected
+tool's schema and identity:
+
+```elixir
+{:ok, result, effects} =
+  Turn.execute("inventory_lookup", %{"sku" => "A123"}, trusted_context,
+    tools: [inventory_entry]
+  )
+```
+
+`Turn` validates the arguments against the entry's input schema, then passes
+its opaque ID as `context.tool_entry_id` to the compiled Action. The ID is
+reserved by Jido.AI and cannot be supplied by the caller's context. Direct
+catalog calls do not inherit Jido.Exec retries, and `execute_module/4` remains
+the module-only path.
+
 ## Result Envelope Contract
 
 Tool execution envelopes are canonical triples:

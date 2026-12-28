@@ -54,14 +54,16 @@ defmodule Jido.AI.Reasoning.ReAct.Strategy do
   alias Jido.AI.Actions.Skill.LoadSkill
   alias Jido.AI.Skill.AgentIntegration
   alias Jido.AI.ToolAdapter
+  alias Jido.AI.ToolRegistry
   alias Jido.AI.Turn
+  alias Jido.Action.Catalog.Entry
   alias Jido.Thread
   alias Jido.Thread.Agent, as: ThreadAgent
 
   @type config :: %{
-          tools: [module()],
+          tools: [ToolAdapter.tool()],
           reqllm_tools: [ReqLLM.Tool.t()],
-          actions_by_name: %{String.t() => module()},
+          actions_by_name: ToolRegistry.t(),
           request_transformer: module() | nil,
           agent_module: module(),
           system_prompt: String.t(),
@@ -252,7 +254,12 @@ defmodule Jido.AI.Reasoning.ReAct.Strategy do
       name: "ai.react.request_error"
     },
     @register_tool => %{
-      schema: Zoi.object(%{tool_module: Zoi.atom()}),
+      schema:
+        Zoi.object(%{
+          tool_module: Zoi.atom() |> Zoi.optional(),
+          tool_entry: Zoi.any() |> Zoi.optional(),
+          replace: Zoi.boolean() |> Zoi.optional()
+        }),
       doc: "Register a new tool dynamically at runtime",
       name: "ai.react.register_tool"
     },
@@ -431,7 +438,7 @@ defmodule Jido.AI.Reasoning.ReAct.Strategy do
       tool_timeout_ms: config[:tool_timeout_ms],
       tool_max_retries: config[:tool_max_retries],
       tool_retry_backoff_ms: config[:tool_retry_backoff_ms],
-      available_tools: Enum.map(Map.get(config, :tools, []), & &1.name()),
+      available_tools: ToolRegistry.ordered_names(config),
       conversation: conversation
     }
     |> Enum.reject(fn {_k, v} -> is_nil(v) or v == "" or v == %{} or v == [] end)
@@ -572,7 +579,7 @@ defmodule Jido.AI.Reasoning.ReAct.Strategy do
         state = StratState.get(agent, %{})
         config = state[:config] || %{}
         provider_opt_keys_by_string = config[:provider_opt_keys_by_string] || %{}
-        run_tool_context = Map.get(params, :tool_context) || %{}
+        run_tool_context = Turn.clear_tool_entry_id(Map.get(params, :tool_context) || %{})
 
         run_req_http_options =
           params |> Map.get(:req_http_options, []) |> normalize_req_http_options()
@@ -648,7 +655,11 @@ defmodule Jido.AI.Reasoning.ReAct.Strategy do
       {agent, [directive]}
     else
       run_tool_context = Map.get(state, :run_tool_context, %{})
-      effective_tool_context = Map.merge(config[:base_tool_context] || %{}, run_tool_context)
+
+      effective_tool_context =
+        Map.merge(config[:base_tool_context] || %{}, run_tool_context)
+        |> Turn.clear_tool_entry_id()
+
       run_req_http_options = Map.get(state, :run_req_http_options, [])
       base_req_http_options = normalize_req_http_options(config[:base_req_http_options])
       effective_req_http_options = base_req_http_options ++ run_req_http_options
@@ -656,7 +667,12 @@ defmodule Jido.AI.Reasoning.ReAct.Strategy do
       provider_opt_keys_by_string = config[:provider_opt_keys_by_string] || %{}
       base_llm_opts = normalize_llm_opts(config[:base_llm_opts], provider_opt_keys_by_string)
       effective_llm_opts = Keyword.merge(base_llm_opts, run_llm_opts)
-      state_snapshot = normalize_map_opt(Map.get(agent, :state, %{}))
+
+      state_snapshot =
+        agent.state
+        |> normalize_map_opt()
+        |> Jido.AI.Checkpoint.without_catalog_tools()
+
       state = PendingInput.stop(state)
 
       with {:ok, effective_tools} <- resolve_request_tools(config, params),
@@ -668,6 +684,7 @@ defmodule Jido.AI.Reasoning.ReAct.Strategy do
             req_http_options: effective_req_http_options,
             llm_opts: effective_llm_opts,
             tools: effective_tools,
+            restrict_tools?: not is_nil(params[:allowed_tools]) or not is_nil(params[:tools]),
             stream_receive_timeout_ms: Map.get(params, :stream_receive_timeout_ms),
             stream_timeout_ms: Map.get(params, :stream_timeout_ms),
             tool_heartbeat_ms: Map.get(params, :tool_heartbeat_ms),
@@ -829,40 +846,29 @@ defmodule Jido.AI.Reasoning.ReAct.Strategy do
 
   defp process_request_error(agent, _params), do: {agent, []}
 
-  defp process_register_tool(agent, %{tool_module: module}) when is_atom(module) do
-    state = StratState.get(agent, %{})
-    config = state[:config]
+  defp process_register_tool(agent, %{tool_entry: %Entry{} = entry} = params) do
+    register_tool(agent, entry, params)
+  end
 
-    new_tools = [module | config[:tools]] |> Enum.uniq()
-    new_actions_by_name = Map.put(config[:actions_by_name], module.name(), module)
-    new_reqllm_tools = ToolAdapter.from_actions(new_tools)
-
-    new_state =
-      Helpers.apply_to_state(
-        state,
-        Helpers.update_tools_config(new_tools, new_actions_by_name, new_reqllm_tools)
-      )
-
-    {put_strategy_state(agent, new_state), []}
+  defp process_register_tool(agent, %{tool_module: module} = params) when is_atom(module) do
+    register_tool(agent, module, params)
   end
 
   defp process_register_tool(agent, _params), do: {agent, []}
 
+  defp register_tool(agent, tool, params) do
+    state = StratState.get(agent, %{})
+
+    case ToolRegistry.register_config(state.config, tool, replace: params[:replace]) do
+      {:ok, config} -> {put_strategy_state(agent, %{state | config: config}), []}
+      {:error, _} -> {agent, []}
+    end
+  end
+
   defp process_unregister_tool(agent, %{tool_name: tool_name}) when is_binary(tool_name) do
     state = StratState.get(agent, %{})
-    config = state[:config]
-
-    new_tools = Enum.reject(config[:tools], fn m -> m.name() == tool_name end)
-    new_actions_by_name = Map.delete(config[:actions_by_name], tool_name)
-    new_reqllm_tools = ToolAdapter.from_actions(new_tools)
-
-    new_state =
-      Helpers.apply_to_state(
-        state,
-        Helpers.update_tools_config(new_tools, new_actions_by_name, new_reqllm_tools)
-      )
-
-    {put_strategy_state(agent, new_state), []}
+    config = ToolRegistry.unregister_config(state.config, tool_name)
+    {put_strategy_state(agent, %{state | config: config}), []}
   end
 
   defp process_unregister_tool(agent, _params), do: {agent, []}
@@ -872,7 +878,7 @@ defmodule Jido.AI.Reasoning.ReAct.Strategy do
 
     new_state =
       Helpers.apply_to_state(state, [
-        Helpers.set_config_field(:base_tool_context, new_context)
+        Helpers.set_config_field(:base_tool_context, Turn.clear_tool_entry_id(new_context))
       ])
 
     {put_strategy_state(agent, new_state), []}
@@ -2011,6 +2017,7 @@ defmodule Jido.AI.Reasoning.ReAct.Strategy do
       model: config[:model],
       system_prompt: config[:system_prompt],
       tools: tools,
+      restrict_tools?: Keyword.get(opts, :restrict_tools?, false),
       request_transformer: request_transformer,
       max_iterations: max_iterations,
       max_tokens: config[:max_tokens],
@@ -2376,14 +2383,16 @@ defmodule Jido.AI.Reasoning.ReAct.Strategy do
 
         :error ->
           raise ArgumentError,
-                "Jido.AI.Reasoning.ReAct.Strategy requires :tools option (list of Jido.Action modules)"
+                "Jido.AI.Reasoning.ReAct.Strategy requires a :tools list"
       end
 
-    tools_modules = Enum.uniq(configured_tools ++ skill_integration.tools)
+    tool_config =
+      case ToolRegistry.initialize(configured_tools ++ skill_integration.tools) do
+        {:ok, tool_config} -> tool_config
+        {:error, reason} -> raise ArgumentError, "invalid ReAct tool configuration: #{inspect(reason)}"
+      end
 
-    actions_by_name = Map.new(tools_modules, &{&1.name(), &1})
-    reqllm_tools = ToolAdapter.from_actions(tools_modules)
-    base_tool_context = Map.get(agent.state, :tool_context) || tool_context_opt
+    base_tool_context = Turn.clear_tool_entry_id(Map.get(agent.state, :tool_context) || tool_context_opt)
 
     raw_model = Keyword.get(opts, :model, Map.get(agent.state, :model, @default_model))
     resolved_model = resolve_model_spec(raw_model)
@@ -2392,10 +2401,7 @@ defmodule Jido.AI.Reasoning.ReAct.Strategy do
     request_policy = validate_request_policy!(Keyword.get(opts, :request_policy, :reject))
     effect_policy = Effects.intersect_policies(agent_effect_policy, strategy_effect_policy)
 
-    %{
-      tools: tools_modules,
-      reqllm_tools: reqllm_tools,
-      actions_by_name: actions_by_name,
+    Map.merge(tool_config, %{
       request_transformer: validate_request_transformer_opt!(Keyword.get(opts, :request_transformer)),
       agent_module: ctx[:agent_module],
       system_prompt: append_system_prompt(normalize_system_prompt_opt(opts), skill_integration.index),
@@ -2433,7 +2439,7 @@ defmodule Jido.AI.Reasoning.ReAct.Strategy do
       base_llm_opts: opts |> Keyword.get(:llm_opts, []) |> normalize_llm_opts(provider_opt_keys_by_string),
       output: opts |> Keyword.get(:output) |> Output.new!(),
       provider_opt_keys_by_string: provider_opt_keys_by_string
-    }
+    })
   end
 
   defp normalize_system_prompt_opt(opts) do
@@ -2491,6 +2497,9 @@ defmodule Jido.AI.Reasoning.ReAct.Strategy do
 
       {:error, {:invalid_action, module, reason}} ->
         {:error, :invalid_tools, "Invalid tool #{inspect(module)}: #{inspect(reason)}"}
+
+      {:error, _reason} ->
+        {:error, :invalid_tools, "Invalid tools override for this request"}
     end
   end
 
@@ -2840,7 +2849,7 @@ defmodule Jido.AI.Reasoning.ReAct.Strategy do
   @doc """
   Returns the list of currently registered tools for the given agent.
   """
-  @spec list_tools(Agent.t()) :: [module()]
+  @spec list_tools(Agent.t()) :: [ToolAdapter.tool()]
   def list_tools(%Agent{} = agent) do
     state = StratState.get(agent, %{})
     config = state[:config] || %{}

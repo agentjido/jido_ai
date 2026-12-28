@@ -9,12 +9,13 @@ defmodule Jido.AI.Reasoning.ReAct.Actions.Helpers do
   """
   @spec build_config(map(), map()) :: Config.t()
   def build_config(params, context) do
-    tools = resolve_tools!(params, context)
+    {tools, restrict_tools?} = resolve_tools!(params, context)
 
     opts = %{
       model: params[:model] || context[:model] || :fast,
       system_prompt: params[:system_prompt],
       tools: tools,
+      restrict_tools?: restrict_tools?,
       request_transformer:
         params[:request_transformer] || context[:request_transformer] ||
           get_in(context, [:plugin_state, :tool_calling, :request_transformer]),
@@ -92,12 +93,18 @@ defmodule Jido.AI.Reasoning.ReAct.Actions.Helpers do
     override_tools = params[:tools]
 
     allowed_tools =
-      params[:allowed_tools] || context[:allowed_tools] ||
-        get_in(context, [:plugin_state, :tool_calling, :allowed_tools])
+      Enum.find(
+        [
+          params[:allowed_tools],
+          context[:allowed_tools],
+          get_in(context, [:plugin_state, :tool_calling, :allowed_tools])
+        ],
+        &(not is_nil(&1))
+      )
 
     case ToolSelection.resolve(normalize_base_tools!(base_tools), override_tools, allowed_tools) do
       {:ok, tools} ->
-        tools
+        {tools, not is_nil(allowed_tools) or not is_nil(override_tools)}
 
       {:error, :invalid_tools} ->
         raise ArgumentError, "invalid ReAct tools: expected a tool map, module, or list of action modules"
@@ -108,8 +115,8 @@ defmodule Jido.AI.Reasoning.ReAct.Actions.Helpers do
       {:error, {:unknown_allowed_tools, unknown}} ->
         raise ArgumentError, "unknown ReAct allowed_tools: #{Enum.join(unknown, ", ")}"
 
-      {:error, {:invalid_action, module, reason}} ->
-        raise ArgumentError, "invalid ReAct tool #{inspect(module)}: #{inspect(reason)}"
+      {:error, reason} ->
+        raise ArgumentError, "invalid ReAct tool registry: #{inspect(reason)}"
     end
   end
 

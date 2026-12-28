@@ -30,7 +30,7 @@ defmodule Jido.AI.Plugins.Chat do
   - `auto_execute`: `true`
   - `max_turns`: `10`
   - `tool_policy`: `:allow_all`
-  - `tools`: `%{}` (normalized via `Jido.AI.ToolAdapter.to_action_map/1`)
+  - `tools`: `%{}` (normalized via `Jido.AI.ToolRegistry.new/1`)
   - `available_tools`: `[]`
 
   The plugin is pass-through for lifecycle callbacks:
@@ -56,26 +56,24 @@ defmodule Jido.AI.Plugins.Chat do
     tags: ["chat", "conversation", "tool-calling", "llm"],
     vsn: "2.0.0"
 
-  alias Jido.AI.ToolAdapter
+  alias Jido.AI.ToolRegistry
 
   @impl Jido.Plugin
   def mount(_agent, config) do
-    tools = Map.get(config, :tools, [])
-    tools_map = ToolAdapter.to_action_map(tools)
-
-    initial_state = %{
-      default_model: Map.get(config, :default_model, :capable),
-      default_max_tokens: Map.get(config, :default_max_tokens, 4096),
-      default_temperature: Map.get(config, :default_temperature, 0.7),
-      default_system_prompt: Map.get(config, :default_system_prompt),
-      auto_execute: Map.get(config, :auto_execute, true),
-      max_turns: Map.get(config, :max_turns, 10),
-      tool_policy: Map.get(config, :tool_policy, :allow_all),
-      tools: tools_map,
-      available_tools: Map.keys(tools_map)
-    }
-
-    {:ok, initial_state}
+    with {:ok, tools} <- ToolRegistry.new(Map.get(config, :tools)) do
+      {:ok,
+       %{
+         default_model: Map.get(config, :default_model, :capable),
+         default_max_tokens: Map.get(config, :default_max_tokens, 4096),
+         default_temperature: Map.get(config, :default_temperature, 0.7),
+         default_system_prompt: Map.get(config, :default_system_prompt),
+         auto_execute: Map.get(config, :auto_execute, true),
+         max_turns: Map.get(config, :max_turns, 10),
+         tool_policy: Map.get(config, :tool_policy, :allow_all),
+         tools: tools,
+         available_tools: Map.keys(tools)
+       }}
+    end
   end
 
   def schema do

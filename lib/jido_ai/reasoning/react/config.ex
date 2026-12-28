@@ -5,7 +5,7 @@ defmodule Jido.AI.Reasoning.ReAct.Config do
 
   alias Jido.AI.Output
   alias Jido.AI.Reasoning.ReAct.RequestTransformer
-  alias Jido.AI.ToolAdapter
+  alias Jido.AI.ToolRegistry
   require Logger
 
   @default_model :fast
@@ -59,6 +59,7 @@ defmodule Jido.AI.Reasoning.ReAct.Config do
               model: Zoi.any(description: "Resolved ReqLLM model input"),
               system_prompt: Zoi.string() |> Zoi.nullish(),
               tools: Zoi.map() |> Zoi.default(%{}),
+              restrict_tools?: Zoi.boolean() |> Zoi.default(false),
               request_transformer: Zoi.atom() |> Zoi.nullish(),
               pending_input_server: Zoi.any() |> Zoi.nullish(),
               max_iterations: Zoi.integer() |> Zoi.default(@default_max_iterations),
@@ -94,9 +95,10 @@ defmodule Jido.AI.Reasoning.ReAct.Config do
     provider_opt_keys_by_string = provider_opt_keys_by_string(resolved_model)
 
     tools =
-      opts_map
-      |> get_opt(:tools, %{})
-      |> ToolAdapter.to_action_map()
+      case ToolRegistry.new(get_opt(opts_map, :tools, %{})) do
+        {:ok, registry} -> registry
+        {:error, reason} -> raise ArgumentError, "invalid ReAct tool registry: #{inspect(reason)}"
+      end
 
     output =
       opts_map
@@ -149,6 +151,7 @@ defmodule Jido.AI.Reasoning.ReAct.Config do
       model: resolved_model,
       system_prompt: normalize_optional_binary(get_opt(opts_map, :system_prompt, nil)),
       tools: tools,
+      restrict_tools?: get_opt(opts_map, :restrict_tools?, false),
       request_transformer: normalize_request_transformer(get_opt(opts_map, :request_transformer, nil)),
       pending_input_server: get_opt(opts_map, :pending_input_server, nil),
       max_iterations:
@@ -193,6 +196,13 @@ defmodule Jido.AI.Reasoning.ReAct.Config do
       Output.fingerprint(config.output)
     ]
 
+    parts =
+      if ToolRegistry.catalog_tools?(config.tools),
+        do: parts ++ [ToolRegistry.fingerprint(config.tools)],
+        else: parts
+
+    parts = if config.restrict_tools?, do: parts ++ ["restricted"], else: parts
+
     :crypto.hash(:sha256, Enum.join(parts, "|"))
     |> Base.url_encode64(padding: false)
   end
@@ -201,11 +211,7 @@ defmodule Jido.AI.Reasoning.ReAct.Config do
   Convert runtime tools to ReqLLM tool definitions.
   """
   @spec reqllm_tools(t()) :: [ReqLLM.Tool.t()]
-  def reqllm_tools(%__MODULE__{} = config) do
-    config.tools
-    |> Map.values()
-    |> ToolAdapter.from_actions()
-  end
+  def reqllm_tools(%__MODULE__{tools: tools}), do: ToolRegistry.definitions(tools)
 
   @doc """
   Returns the effective runtime event-stream idle timeout.
