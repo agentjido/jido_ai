@@ -181,6 +181,28 @@ mix test test/jido_ai/live/react_stream_timeout_live_test.exs \
 Client cleanup evidence does not establish when the remote provider stops
 its own computation.
 
+## Catalog Tool Execution And Continuation
+
+The runtime `tools:` option accepts a list or name-keyed map of compiled Action
+modules and `Jido.Action.Catalog.Entry` values. [Tool Calling With Actions](tool_calling_with_actions.md#expose-catalog-entries-as-individual-tools)
+shows how to construct entries that share one implementation.
+
+Select grants before starting a run. A per-turn `transform_request/4` may
+narrow the supplied tools, including to an empty map. It cannot change which
+entry an existing tool name resolves to. Use a request-level `tools:` override
+to supply a different registry before the run starts.
+
+Continuation tokens store selected tool names and fingerprints. Resume with
+the same trusted configuration; removing or replacing a catalog entry makes
+the previous token incompatible. Check current authorization again on every
+invocation, including after resume.
+
+For external calls that can have side effects, set `tool_max_retries: 0`.
+Cancellation ends the ReAct request but may leave already-dispatched work
+running. A timeout likewise does not tell you whether the provider committed
+the operation. Reconcile ambiguous outcomes and deduplicate side effects in
+the host when the same business operation can be requested again.
+
 ## Parallel Tool Ordering
 
 ReAct may execute tool calls concurrently (`tool_concurrency > 1`), but runtime output remains deterministic:

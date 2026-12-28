@@ -1,14 +1,14 @@
 defmodule Jido.AI.ToolAdapter do
   @moduledoc """
-  Adapts Jido Actions into ReqLLM.Tool structs for LLM consumption.
+  Adapts Jido Action modules and catalog entries into ReqLLM.Tool structs.
 
   This module bridges Jido domain concepts (actions with schemas) to ReqLLM's
   tool representation.
 
   ## Design
 
-  - **Schema-focused**: Tools use a noop callback; Jido owns execution via `Directive.ToolExec`
-  - **Adapter pattern**: Converts `Jido.Action` behaviour → `ReqLLM.Tool` struct
+  - **Schema-focused**: Tools use a noop callback; `Jido.AI.Turn` owns execution
+  - **Adapter pattern**: Projects Action metadata into a `ReqLLM.Tool` struct
   - **Single source of truth**: All action→tool conversion goes through this module
 
   ## Usage
@@ -33,6 +33,9 @@ defmodule Jido.AI.ToolAdapter do
   alias Jido.Action.Schema, as: ActionSchema
 
   @type tool :: module() | Entry.t()
+
+  @schema_maps ~w($defs definitions dependencies dependentSchemas patternProperties properties)
+  @schema_data ~w(const default enum examples)
 
   @doc "Returns the tool's model-facing name."
   @spec name(tool()) :: String.t()
@@ -105,7 +108,7 @@ defmodule Jido.AI.ToolAdapter do
 
   defp valid_catalog_schema?(%{"type" => "object", "properties" => properties} = schema)
        when is_map(properties) do
-    if json_schema_data?(schema) do
+    if json_data?(schema) and local_schema?(schema) do
       case ReqLLM.Schema.validate(%{}, schema) do
         {:ok, _} -> true
         {:error, %{tag: :json_schema_validation_failed}} -> true
@@ -120,19 +123,44 @@ defmodule Jido.AI.ToolAdapter do
 
   # Catalog schemas describe local data. Disallow foreign references and JSV
   # extensions that could invoke casts when validating a tool call.
-  defp json_schema_data?(value) when is_map(value) and not is_struct(value) do
-    Enum.all?(value, fn
-      {"$ref", "#" <> _ = ref} -> String.valid?(ref)
-      {"$ref", _} -> false
-      {"$dynamicRef", _} -> false
-      {"x-jsv-" <> _, _} -> false
-      {key, child} -> is_binary(key) and String.valid?(key) and json_schema_data?(child)
+  defp local_schema?(schema) when is_map(schema) do
+    Enum.all?(schema, fn
+      {"$ref", "#" <> _} ->
+        true
+
+      {"$ref", _} ->
+        false
+
+      {"$dynamicRef", _} ->
+        false
+
+      {"$recursiveRef", _} ->
+        false
+
+      {"x-jsv-" <> _, _} ->
+        false
+
+      {key, definitions} when key in @schema_maps and is_map(definitions) ->
+        Enum.all?(Map.values(definitions), &local_schema?/1)
+
+      {key, _} when key in @schema_data ->
+        true
+
+      {_key, child} ->
+        local_schema?(child)
     end)
   end
 
-  defp json_schema_data?(value) when is_list(value), do: Enum.all?(value, &json_schema_data?/1)
-  defp json_schema_data?(value) when is_binary(value), do: String.valid?(value)
-  defp json_schema_data?(value), do: is_number(value) or is_boolean(value) or is_nil(value)
+  defp local_schema?(children) when is_list(children), do: Enum.all?(children, &local_schema?/1)
+  defp local_schema?(_), do: true
+
+  defp json_data?(map) when is_map(map) and not is_struct(map) do
+    Enum.all?(map, fn {key, value} -> is_binary(key) and String.valid?(key) and json_data?(value) end)
+  end
+
+  defp json_data?(list) when is_list(list), do: Enum.all?(list, &json_data?/1)
+  defp json_data?(string) when is_binary(string), do: String.valid?(string)
+  defp json_data?(value), do: is_number(value) or is_boolean(value) or is_nil(value)
 
   # ============================================================================
   # Action Conversion
@@ -237,7 +265,9 @@ defmodule Jido.AI.ToolAdapter do
   end
 
   @doc false
-  def parameter_schema(tool, strict \\ false), do: build_json_schema(input_schema(tool), strict)
+  def parameter_schema(tool, strict \\ false)
+  def parameter_schema(%Entry{input_schema: schema}, false), do: schema
+  def parameter_schema(tool, strict), do: build_json_schema(input_schema(tool), strict)
 
   @doc """
   Normalizes tool input into an action lookup map (`%{name => module}`).

@@ -16,6 +16,7 @@ Implement tool-using AI behavior with explicit model policy, bounded execution, 
 
 ## Library Author Patterns
 - Define tools as `Jido.Action` modules with small, deterministic behavior.
+- For runtime definitions backed by a shared Action, register trusted `Jido.Action.Catalog.Entry` values. Use the runtime-provided `context.tool_entry_id` to resolve and independently authorize each invocation.
 - Compose strategy agents (`ReAct`, `CoD`, `CoT`, `AoT`, etc.) by workload profile.
 - Route AI outputs into domain actions instead of embedding domain mutation in prompts.
 - Add telemetry hooks for request, LLM, and tool lifecycle events.

@@ -540,6 +540,8 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
   defp normalize_request_messages(%{messages: messages}) when is_list(messages), do: {:ok, messages}
   defp normalize_request_messages(_request), do: {:error, :invalid_request_messages}
 
+  defp normalize_request_tools(%{tools: tools}, tools), do: {:ok, tools}
+
   defp normalize_request_tools(%{tools: tools}, available) do
     with {:ok, selected} <- ToolSelection.normalize_input(tools) do
       if Enum.all?(selected, fn {name, tool} -> ToolRegistry.fetch(available, name) == {:ok, tool} end) do

@@ -1,0 +1,454 @@
+defmodule Jido.AI.Integration.CatalogToolsTest do
+  use ExUnit.Case, async: false
+  use Mimic
+
+  import ExUnit.CaptureLog
+  import Jido.AI.Test
+
+  alias Jido.AI
+  alias Jido.AI.Reasoning.ReAct
+  alias Jido.AI.Reasoning.ReAct.{Config, State, Token}
+  alias Jido.AI.{Checkpoint, Observe}
+  alias Jido.Action.Catalog.Entry
+
+  @inventory_id "private-routing:instance-42:inventory:1"
+  @license_id "private-routing:instance-42:license:1"
+
+  defmodule SharedAction do
+    use Jido.Action, name: "shared_catalog_callback", description: "Dispatch a catalog tool", schema: []
+
+    @impl true
+    def run(_params, %{mode: :revoked, tool_entry_id: id, test_pid: test_pid}) do
+      send(test_pid, {:revoked, id})
+      {:error, %{type: :not_authorized, message: "Grant no longer active", retryable?: false}}
+    end
+
+    def run(params, context) do
+      identity = Map.take(context, [:tool_entry_id, :tool_call_id, :request_id, :actor, :path])
+      visible_context = Map.take(context, [:state, :tool_context, "tool_entry_id"])
+      send(context.test_pid, {:dispatched, self(), params, identity, visible_context})
+
+      case context[:mode] do
+        :hold ->
+          receive do
+            :release -> {:ok, %{"accepted" => true}}
+          end
+
+        _ ->
+          {:ok, %{"accepted" => true}}
+      end
+    end
+  end
+
+  defmodule NativeAction do
+    use Jido.Action,
+      name: "native_tool",
+      description: "Accept a count",
+      schema: [count: [type: :integer, required: true]]
+
+    @impl true
+    def run(params, context) do
+      send(context.test_pid, {:native, params, Map.take(context, [:tool_entry_id, "tool_entry_id"])})
+      {:ok, %{"count" => params.count}}
+    end
+  end
+
+  defmodule CatalogAgent do
+    use Jido.AI.Agent,
+      name: "catalog_tools_test_agent",
+      tools: [NativeAction],
+      streaming: false,
+      tool_max_retries: 0
+
+    @impl true
+    def before_tool_call(call, context) do
+      case {call.name, context[:rewrite]} do
+        {"inventory_lookup", :invalid_arguments} -> {:ok, %{call | arguments: %{"sku" => false}}}
+        {"inventory_lookup", :change_callback} -> {:ok, %{call | action_module: NativeAction}}
+        _ -> {:ok, call}
+      end
+    end
+  end
+
+  defmodule NoTools do
+    def transform_request(_request, _state, _config, _context), do: {:ok, %{tools: %{}}}
+  end
+
+  defmodule ReplaceEntry do
+    def transform_request(%{tools: %{"inventory_lookup" => entry}}, _state, _config, _context) do
+      {:ok, %{tools: %{"inventory_lookup" => %{entry | id: "replacement-id"}}}}
+    end
+  end
+
+  setup :set_mimic_from_context
+
+  setup do
+    if is_nil(Process.whereis(Jido)), do: start_supervised!({Jido, name: Jido})
+
+    inventory =
+      entry(
+        "inventory_lookup",
+        @inventory_id,
+        %{
+          "sku" => %{"type" => "string"},
+          "filters" => %{
+            "type" => "object",
+            "properties" => %{
+              "include_reserved" => %{"type" => "boolean"},
+              "minimum" => %{"type" => "integer"},
+              "tags" => %{"type" => "array", "items" => %{"type" => "string"}},
+              "options" => %{"type" => "object", "properties" => %{}}
+            }
+          }
+        },
+        ["sku"]
+      )
+
+    license = entry("license_check", @license_id, %{"active" => %{"type" => "boolean"}}, ["active"])
+    %{inventory: inventory, license: license}
+  end
+
+  test "live registration exposes independent calls through the real ReAct worker", ctx do
+    {:ok, pid} = start_agent(ctx)
+
+    script =
+      expect_react do
+        user("Check both")
+        call("inventory_lookup", %{"sku" => "ABC"}, id: "inventory-call")
+        call("license_check", %{"active" => false}, id: "license-call")
+        call("native_tool", %{"count" => 0}, id: "native-call")
+        answer("Both checked.")
+      end
+
+    tool_context = %{
+      "tool_entry_id" => "spoofed-string",
+      tool_entry_id: "spoofed-atom",
+      test_pid: self(),
+      actor: :verified,
+      path: ["existing"]
+    }
+
+    opts = [tool_context: tool_context, stream_event_timeout_ms: 5_000] ++ react_opts(script)
+    assert {:ok, %{request: request, events: events}} = CatalogAgent.ask_stream(pid, "Check both", opts)
+    events = Enum.to_list(events)
+    assert {:ok, "Both checked."} = CatalogAgent.await(request, timeout: 5_000)
+
+    assert_received {:dispatched, _, %{"sku" => "ABC"},
+                     %{
+                       tool_entry_id: @inventory_id,
+                       tool_call_id: "inventory-call",
+                       actor: :verified,
+                       path: ["existing"],
+                       request_id: request_id
+                     }, public_context}
+
+    assert request_id == request.id
+    refute inspect(public_context) =~ "private-routing"
+    refute inspect(public_context) =~ "spoofed"
+
+    assert_received {:dispatched, _, %{"active" => false}, %{tool_entry_id: @license_id, tool_call_id: "license-call"},
+                     _}
+
+    assert_received {:native, %{count: 0}, empty}
+    assert empty == %{}
+    refute inspect(events) =~ "private-routing"
+
+    assert {:ok, _} = AI.unregister_tool(pid, "inventory_lookup")
+    assert {:ok, [ctx.license, NativeAction]} == AI.list_tools(pid)
+    assert {:ok, false} = AI.has_tool?(pid, "inventory_lookup")
+  end
+
+  test "parallel calls use distinct entry identities and project only public provider fields", ctx do
+    owner = self()
+    id = make_ref()
+
+    :telemetry.attach_many(
+      id,
+      [Observe.tool_execute(:start), Observe.tool_execute(:stop), Observe.tool(:start), Observe.tool(:complete)],
+      fn event, _, metadata, _ -> send(owner, {:tool_telemetry, event, metadata}) end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(id) end)
+
+    filters = %{"include_reserved" => false, "minimum" => 0, "tags" => [], "options" => %{}}
+    inventory_args = %{"sku" => "ABC", "filters" => filters}
+
+    stub_model(owner, [
+      ReqLLM.ToolCall.new("inventory-call", "inventory_lookup", Jason.encode!(inventory_args)),
+      ReqLLM.ToolCall.new("license-call", "license_check", ~s({"active":false})),
+      ReqLLM.ToolCall.new("native-call", "native_tool", ~s({"count":0}))
+    ])
+
+    logs =
+      capture_log(fn ->
+        config = Config.new(tools: [ctx.inventory, NativeAction, ctx.license], streaming: false, tool_max_retries: 0)
+        result = ReAct.run("Parallel tools", config, context: %{test_pid: owner})
+        assert result.result == "Finished"
+        refute inspect(result.trace) =~ "private-routing"
+      end)
+
+    assert_received {:provider, first_messages, [inventory, license, native]}
+    assert inventory.name == "inventory_lookup"
+    assert inventory.parameter_schema["required"] == ["sku"]
+    assert license.name == "license_check"
+    assert license.parameter_schema["required"] == ["active"]
+    assert native.name == "native_tool"
+    refute inspect([first_messages, inventory, license, native]) =~ "private-routing"
+    refute inspect([inventory, license, native]) =~ "internal-catalog-metadata"
+    assert_received {:provider, continuation_messages, _tools}
+    refute inspect(continuation_messages) =~ "private-routing"
+
+    assert_received {:dispatched, _, ^inventory_args, %{tool_entry_id: @inventory_id, tool_call_id: "inventory-call"},
+                     _}
+
+    assert_received {:dispatched, _, %{"active" => false}, %{tool_entry_id: @license_id, tool_call_id: "license-call"},
+                     _}
+
+    assert_received {:native, %{count: 0}, _}
+    refute logs =~ "private-routing"
+
+    assert_received {:tool_telemetry, [:jido, :ai, :tool, :execute, :start],
+                     %{tool_name: "inventory_lookup"} = metadata}
+
+    refute inspect(metadata) =~ "private-routing"
+  end
+
+  test "in-flight replacement keeps the old identity and other agents stay isolated", ctx do
+    {:ok, first} = start_agent(ctx)
+    other = %{ctx.inventory | id: "private-routing:other:inventory:1"}
+    {:ok, second} = start_agent(%{ctx | inventory: other})
+    replacement = %{ctx.inventory | id: "private-routing:instance-42:inventory:2"}
+
+    assert {:error, {:tool_name_collision, "inventory_lookup"}} = AI.register_tool(first, replacement)
+    assert {:ok, request} = ask_inventory(first, "old invocation", test_pid: self(), mode: :hold)
+    assert_receive {:dispatched, action, %{"sku" => "ABC"}, %{tool_entry_id: @inventory_id}, _}, 2_000
+    assert {:ok, _} = AI.register_tool(first, replacement, replace: true)
+
+    assert {:ok, other_request} = ask_inventory(second, "other agent", test_pid: self())
+    other_id = other.id
+    assert_receive {:dispatched, _, _, %{tool_entry_id: ^other_id}, _}, 2_000
+    assert {:ok, "Finished"} = CatalogAgent.await(other_request, timeout: 5_000)
+
+    send(action, :release)
+    assert {:ok, "Finished"} = CatalogAgent.await(request, timeout: 5_000)
+    assert {:ok, later} = ask_inventory(first, "new invocation", test_pid: self())
+    replacement_id = replacement.id
+    assert_receive {:dispatched, _, _, %{tool_entry_id: ^replacement_id}, _}, 2_000
+    assert {:ok, "Finished"} = CatalogAgent.await(later, timeout: 5_000)
+  end
+
+  test "overrides, empty allowlists and empty turn selection fail closed", ctx do
+    {:ok, pid} = start_agent(ctx)
+    assert {:error, :invalid_allowed_tools} = CatalogAgent.ask(pid, "bad restriction", allowed_tools: false)
+
+    for {prompt, options} <- [
+          {"empty allowlist", [allowed_tools: []]},
+          {"scoped override", [tools: [ctx.license], allowed_tools: ["license_check"]]},
+          {"empty turn", [request_transformer: NoTools]}
+        ] do
+      assert {:ok, request} = ask_inventory(pid, prompt, [test_pid: self()], options)
+      assert {:ok, "Finished"} = CatalogAgent.await(request, timeout: 5_000)
+      refute_received {:dispatched, _, _, _, _}
+    end
+
+    assert {:ok, request} = ask_inventory(pid, "swap attempt", [test_pid: self()], request_transformer: ReplaceEntry)
+    assert {:error, _} = CatalogAgent.await(request, timeout: 5_000)
+    refute_received {:dispatched, _, _, _, _}
+  end
+
+  test "concurrent registration rejects a collision without overwriting the winner", ctx do
+    {:ok, pid} = start_agent(ctx)
+    first = %{ctx.inventory | name: "shared_name"}
+    second = %{ctx.license | name: "shared_name"}
+
+    results =
+      [first, second]
+      |> Task.async_stream(&AI.register_tool(pid, &1), ordered: false)
+      |> Enum.map(fn {:ok, result} -> result end)
+
+    assert [{:ok, winner}] = Enum.filter(results, &match?({:ok, _}, &1))
+    assert [{:error, {:tool_name_collision, "shared_name"}}] = Enum.filter(results, &match?({:error, _}, &1))
+    assert get_in(AI.get_strategy_config(winner), [:actions_by_name, "shared_name"]) in [first, second]
+    assert {:ok, tools} = AI.list_tools(pid)
+    assert tools == AI.list_tools(winner)
+  end
+
+  test "guardrails see rewritten arguments before validation and interceptors cannot change the callback", ctx do
+    {:ok, pid} = start_agent(ctx)
+    owner = self()
+
+    context = [
+      test_pid: owner,
+      rewrite: :invalid_arguments,
+      __tool_guardrail_callback__: fn call ->
+        send(owner, {:guardrail, call.arguments})
+        :ok
+      end
+    ]
+
+    assert {:ok, request} = ask_inventory(pid, "rewrite arguments", context)
+    assert {:ok, "Finished"} = CatalogAgent.await(request, timeout: 5_000)
+    assert_received {:guardrail, %{"sku" => false}}
+    refute_received {:dispatched, _, _, _, _}
+
+    assert {:ok, request} = ask_inventory(pid, "replace callback", test_pid: owner, rewrite: :change_callback)
+    assert {:error, _} = CatalogAgent.await(request, timeout: 5_000)
+    refute_received {:dispatched, _, _, _, _}
+    refute_received {:native, _, _}
+  end
+
+  test "malformed model JSON is not treated as an empty business object", ctx do
+    empty = entry("no_input", ctx.inventory.id, %{}, [])
+    stub_model(self(), [ReqLLM.ToolCall.new("invalid", "no_input", "not-json")])
+    config = Config.new(tools: [empty], streaming: false, tool_max_retries: 0)
+    result = ReAct.run("Malformed invocation", config, context: %{test_pid: self()})
+
+    assert Enum.any?(
+             result.trace,
+             &match?(%{kind: :tool_completed, data: %{result: {:error, %{type: :validation}, []}}}, &1)
+           )
+
+    refute_received {:dispatched, _, _, _, _}
+  end
+
+  test "checkpoints remove grants and stale tokens cannot redirect pending calls", ctx do
+    {:ok, pid} = start_agent(ctx)
+    {:ok, server} = Jido.AgentServer.state(pid)
+    durable = server.agent.state |> Checkpoint.sanitize_state() |> Checkpoint.rehydrate_state()
+    assert AI.list_tools(%{server.agent | state: durable}) == [NativeAction]
+    refute inspect(durable) =~ "private-routing"
+
+    script =
+      expect_react do
+        user("Resume")
+        answer("Resumed")
+      end
+
+    config = Config.new(tools: [ctx.inventory, ctx.license], tool_max_retries: 0, llm_opts: react_llm_opts(script))
+    state = State.new("Resume", config.system_prompt)
+    selected = Map.take(config.tools, ["inventory_lookup"])
+
+    pending = %ReAct.PendingToolCall{
+      name: "inventory_lookup",
+      id: "pending",
+      arguments: %{"sku" => "ABC"},
+      action_module: NativeAction
+    }
+
+    token =
+      Token.issue(%{state | active_tools: selected, status: :awaiting_tools, pending_tool_calls: [pending]}, config)
+
+    assert {:ok, restored, payload} = Token.decode_state(token, config)
+    refute inspect(payload) =~ "private-routing"
+    assert restored.active_tools == selected
+    assert [%{action_module: nil}] = restored.pending_tool_calls
+
+    assert {:ok, resumed} = ReAct.continue(token, config, context: %{test_pid: self()})
+    assert %{result: "Resumed", termination_reason: :final_answer} = ReAct.collect_stream(resumed.events)
+    assert_received {:dispatched, _, %{"sku" => "ABC"}, %{tool_entry_id: @inventory_id, tool_call_id: "pending"}, _}
+    refute_received {:native, _, _}
+
+    replacement = %{ctx.inventory | id: "private-routing:different:inventory:2"}
+    changed = %{config | tools: Map.put(config.tools, "inventory_lookup", replacement)}
+    assert {:error, :token_config_mismatch} = ReAct.continue(token, changed)
+    assert {:error, :token_config_mismatch} = ReAct.continue(token, %{config | tools: %{}})
+  end
+
+  test "timeout and cancellation do not replay a dispatched call with retries disabled", ctx do
+    script = inventory_script("Timeout invocation")
+
+    config =
+      Config.new(
+        tools: [ctx.inventory],
+        tool_max_retries: 0,
+        tool_timeout_ms: 30,
+        llm_opts: react_llm_opts(script)
+      )
+
+    result = ReAct.run("Timeout invocation", config, context: %{test_pid: self(), mode: :hold})
+
+    assert_received {:dispatched, _, _, %{tool_entry_id: @inventory_id}, _}
+    refute_received {:dispatched, _, _, _, _}
+
+    assert Enum.any?(
+             result.trace,
+             &match?(%{kind: :tool_completed, data: %{result: {:error, %{type: :timeout}, _}}}, &1)
+           )
+
+    {:ok, pid} = start_agent(ctx)
+    assert {:ok, request} = ask_inventory(pid, "cancel invocation", test_pid: self(), mode: :hold)
+    assert_receive {:dispatched, action, _, %{tool_entry_id: @inventory_id}, _}, 2_000
+    monitor = Process.monitor(action)
+    assert :ok = CatalogAgent.cancel(pid, request_id: request.id)
+    assert {:error, _} = CatalogAgent.await(request, timeout: 5_000)
+    # Cancellation stops the run, but cannot take back work already handed to
+    # Jido.Exec's supervised task. Let that invocation finish after cancellation.
+    send(action, :release)
+    assert_receive {:DOWN, ^monitor, :process, ^action, _}, 2_000
+    refute_received {:dispatched, _, _, _, _}
+  end
+
+  test "host revocation is terminal and does not retry", ctx do
+    {:ok, pid} = start_agent(ctx)
+    assert {:ok, request} = ask_inventory(pid, "revoked grant", test_pid: self(), mode: :revoked)
+    assert {:ok, "Finished"} = CatalogAgent.await(request, timeout: 5_000)
+    assert_received {:revoked, @inventory_id}
+    refute_received {:dispatched, _, _, _, _}
+    refute_received {:revoked, _}
+  end
+
+  defp start_agent(%{inventory: inventory, license: license}) do
+    {:ok, pid} = Jido.AgentServer.start_link(agent: CatalogAgent)
+    assert {:ok, _} = AI.register_tool(pid, inventory)
+    assert {:ok, _} = AI.register_tool(pid, license)
+    {:ok, pid}
+  end
+
+  defp ask_inventory(pid, prompt, context, opts \\ []) do
+    reset =
+      Jido.Signal.new!(
+        "ai.react.context.modify",
+        %{
+          op_id: Jido.Util.generate_id(),
+          operation: %{type: :replace, reason: :manual, result_context: Jido.AI.Context.new()}
+        },
+        source: "/test/catalog_tools"
+      )
+
+    assert {:ok, _} = Jido.AgentServer.call(pid, reset)
+    script = inventory_script(prompt)
+    CatalogAgent.ask(pid, prompt, opts ++ react_opts(script) ++ [tool_context: Map.new(context)])
+  end
+
+  defp inventory_script(prompt) do
+    expect_react do
+      user(prompt)
+      call("inventory_lookup", %{"sku" => "ABC"}, id: "inventory-call")
+      answer("Finished")
+    end
+  end
+
+  defp entry(name, id, properties, required) do
+    Entry.from_module!(SharedAction,
+      id: id,
+      name: name,
+      description: "Use #{name}",
+      source: :runtime,
+      input_schema: %{"type" => "object", "properties" => properties, "required" => required},
+      metadata: %{internal: "internal-catalog-metadata"}
+    )
+  end
+
+  defp stub_model(owner, calls) do
+    Mimic.stub(ReqLLM.Generation, :generate_text, fn _model, messages, opts ->
+      send(owner, {:provider, messages, opts[:tools]})
+
+      if Enum.any?(messages, &(&1.role == :tool)) do
+        {:ok, %{message: %{content: "Finished"}, finish_reason: :stop}}
+      else
+        {:ok, %{message: %{tool_calls: calls}, finish_reason: :tool_calls}}
+      end
+    end)
+  end
+end

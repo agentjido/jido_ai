@@ -26,7 +26,9 @@ defmodule Jido.AI.Turn do
   @type execute_opts :: [
           timeout: pos_integer() | nil,
           tools: ToolRegistry.input(),
-          telemetry_metadata: map()
+          telemetry_metadata: map(),
+          max_retries: non_neg_integer(),
+          log_level: Logger.level()
         ]
   @type execute_result :: {:ok, term(), [term()]} | {:error, term(), [term()]}
   @type run_opts :: [timeout: pos_integer() | nil, tools: ToolRegistry.input()]

@@ -20,6 +20,72 @@ defmodule MyApp.Actions.Multiply do
 end
 ```
 
+## Expose Catalog Entries As Individual Tools
+
+Use `Jido.Action.Catalog.Entry` when trusted application code knows the tool
+definitions at runtime. Different entries can share one compiled Action and
+still have independent names, descriptions and schemas.
+
+```elixir
+alias Jido.Action.Catalog.Entry
+
+defmodule MyApp.Actions.Lookup do
+  use Jido.Action, name: "lookup", description: "Run an authorized lookup", schema: []
+
+  @impl true
+  def run(params, %{tool_entry_id: id} = context) do
+    MyApp.Lookups.authorize_and_run(id, params, context)
+  end
+end
+
+[inventory, orders] =
+  for {name, field, description} <- [
+        {"inventory_lookup", "sku", "Look up stock by SKU"},
+        {"order_lookup", "order_number", "Look up an order by number"}
+      ] do
+    Entry.from_module!(MyApp.Actions.Lookup,
+      id: "store:primary:#{name}:1",
+      name: name,
+      description: description,
+      input_schema: %{
+        "type" => "object",
+        "properties" => %{field => %{"type" => "string"}},
+        "required" => [field]
+      },
+      source: :runtime
+    )
+  end
+
+{:ok, _agent} = Jido.AI.register_tool(server, inventory)
+{:ok, _agent} = Jido.AI.register_tool(server, orders)
+{:ok, _agent} = Jido.AI.unregister_tool(server, "order_lookup")
+```
+
+Register only entries the current agent is allowed to see. The model sees the
+entry's `name`, `description` and business input schema. `context.tool_entry_id`
+is set by Jido.AI from the selected entry immediately before execution. Use
+that ID to resolve the operation and reauthorize against current grants. Do
+not use an ID as a credential or include it in public descriptions, errors or
+results.
+
+ReAct runs validate the final catalog arguments after tool hooks and guardrails.
+Jido.Exec still runs the compiled Action's validation. An empty static `schema: []`
+lets a shared Action receive heterogeneous string-keyed payloads. Validate
+provider results in the Action; the catalog's `output_schema` is available as
+metadata and does not replace the compiled module's output validation.
+
+Registering the identical entry is idempotent. To change an existing tool name
+to a different entry, use `replace: true`. In-flight requests retain the entry
+they selected; reauthorization is what makes a grant revocation effective for
+those requests. Catalog registrations are removed from durable agent
+checkpoints; reinstall current grants after restoring the agent.
+
+The compile-time `use Jido.AI.Agent, tools: [...]` option still takes Action
+modules. Runtime registration, `register_tool_direct/3`, and request `tools:`
+overrides accept catalog entries. The application-side `Jido.AI.list_tools/1`
+can return both modules and entries; use `Jido.AI.ToolAdapter.name/1` for the
+name of either.
+
 ## Tool I/O Boundary
 
 Tool actions may be pure or effectful. In ReAct-style loops, the model calls a

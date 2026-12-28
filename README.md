@@ -167,6 +167,9 @@ end
 - `tools:` replaces the tool registry for one request.
 - `request_transformer:` lets you reshape each LLM turn, including dynamic tool gating and structured-output schemas.
 
+Register [`Jido.Action.Catalog.Entry` values](guides/user/tool_calling_with_actions.md#expose-catalog-entries-as-individual-tools)
+to expose distinct runtime tools backed by a shared compiled Action.
+
 After a ReAct run, `snapshot.result` is the final assistant answer. Completed
 tool outputs are available separately through
 `snapshot.details[:tool_results]`, so callers do not need to parse conversation

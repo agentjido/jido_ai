@@ -337,12 +337,16 @@ defmodule Jido.AI do
   @doc """
   Registers a tool module with a running agent.
 
-  The tool must implement the `Jido.Action` behaviour (have `name/0`, `schema/0`, and `run/2`).
+  Pass a compiled Action module or a trusted `Jido.Action.Catalog.Entry`.
+  Catalog entries keep their model-facing names even when they share an Action
+  module. The Action receives the selected entry's ID as `context.tool_entry_id`.
 
   ## Options
 
     * `:timeout` - Call timeout in milliseconds (default: 5000)
-    * `:validate` - Validate tool implements required callbacks (default: true)
+    * `:validate` - Validate native modules before sending the signal (default: true).
+      Catalog entries are always validated.
+    * `:replace` - Replace a different tool with the same name (default: false).
 
   ## Examples
 
@@ -427,6 +431,10 @@ defmodule Jido.AI do
   @doc """
   Lists all currently registered tools for an agent.
 
+  Returns native Action modules and catalog entries, with new registrations
+  prepended to the list.
+  `Jido.AI.ToolAdapter.name/1` accepts either representation.
+
   Can be called with either an agent struct or an agent server (PID/name).
 
   ## Examples
@@ -497,7 +505,9 @@ defmodule Jido.AI do
 
   ## Options
 
-    * `:validate` - Validate tool implements required callbacks (default: true)
+    * `:validate` - Validate native modules before registration (default: true).
+      Catalog entries are always validated.
+    * `:replace` - Replace a different tool with the same name (default: false).
   """
   @spec register_tool_direct(Jido.Agent.t(), ToolAdapter.tool(), keyword()) ::
           {:ok, Jido.Agent.t()} | {:error, term()}

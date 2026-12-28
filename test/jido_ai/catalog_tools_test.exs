@@ -2,6 +2,7 @@ defmodule Jido.AI.CatalogToolsTest do
   use ExUnit.Case, async: true
 
   alias Jido.AI.{ToolAdapter, ToolRegistry, Turn}
+  alias Jido.AI.Actions.ToolCalling.{ExecuteTool, ListTools}
   alias Jido.Action.Catalog.Entry
 
   defmodule SharedAction do
@@ -10,7 +11,10 @@ defmodule Jido.AI.CatalogToolsTest do
     @impl true
     def run(params, context) do
       send(context.test_pid, {:catalog_call, params, Map.take(context, [:tool_entry_id, :tool_call_id, :actor])})
-      {:ok, %{"accepted" => true}}
+
+      if context[:timeout_result?],
+        do: {:error, Jido.Action.Error.timeout_error("Unknown outcome")},
+        else: {:ok, %{"accepted" => true}}
     end
   end
 
@@ -130,5 +134,40 @@ defmodule Jido.AI.CatalogToolsTest do
 
     assert {:ok, _, []} = Turn.execute(entry.name, %{}, %{test_pid: self()}, tools: entry)
     assert_receive {:catalog_call, %{}, _}
+  end
+
+  test "tool listing and named execution share a catalog registry without exposing its metadata", %{entries: entries} do
+    [inventory, _] = entries
+    context = %{tools: entries, test_pid: self()}
+    assert {:ok, listing} = ListTools.run(%{allowed_tools: [inventory.name]}, context)
+    assert [%{name: "inventory_lookup", schema: schema}] = listing.tools
+    assert schema == inventory.input_schema
+    refute inspect(listing) =~ inventory.id
+
+    assert {:ok, %{tool_name: "inventory_lookup"}} =
+             ExecuteTool.run(%{tool_name: inventory.name, params: %{"sku" => "ABC"}}, context)
+
+    id = inventory.id
+    assert_receive {:catalog_call, %{"sku" => "ABC"}, %{tool_entry_id: ^id}}
+  end
+
+  test "a business field with a schema keyword in its name remains a string key", %{entries: [entry | _]} do
+    schema = %{"type" => "object", "properties" => %{"$ref" => %{"type" => "string"}}}
+    entry = %{entry | input_schema: schema}
+    assert :ok = ToolAdapter.validate(entry)
+    assert ToolAdapter.from_action(entry).parameter_schema == schema
+
+    assert {:ok, _, []} = Turn.execute(entry.name, %{"$ref" => "record"}, %{test_pid: self()}, tools: entry)
+    assert_receive {:catalog_call, %{"$ref" => "record"}, _}
+  end
+
+  test "a direct catalog execution does not inherit Exec retries", %{entries: [entry | _]} do
+    context = %{test_pid: self(), timeout_result?: true}
+
+    assert {:error, %{type: :timeout}, []} =
+             Turn.execute(entry.name, %{"sku" => "A123"}, context, tools: entry, log_level: :debug)
+
+    assert_received {:catalog_call, %{"sku" => "A123"}, _}
+    refute_received {:catalog_call, _, _}
   end
 end

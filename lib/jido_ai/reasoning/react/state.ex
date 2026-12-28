@@ -323,9 +323,8 @@ defmodule Jido.AI.Reasoning.ReAct.State do
 
   defp restore_pending(items) when is_list(items) do
     Enum.map(items, fn
-      %PendingToolCall{} = call -> call
-      %{} = map -> struct(PendingToolCall, map)
-      _ -> %PendingToolCall{id: "", name: ""}
+      %{} = call -> call |> Map.delete(:__struct__) |> Map.reject(fn {_key, value} -> is_nil(value) end)
+      _ -> %{id: "", name: ""}
     end)
   end
 

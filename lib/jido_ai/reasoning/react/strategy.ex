@@ -579,7 +579,7 @@ defmodule Jido.AI.Reasoning.ReAct.Strategy do
         state = StratState.get(agent, %{})
         config = state[:config] || %{}
         provider_opt_keys_by_string = config[:provider_opt_keys_by_string] || %{}
-        run_tool_context = Map.get(params, :tool_context) || %{}
+        run_tool_context = Turn.clear_tool_entry_id(Map.get(params, :tool_context) || %{})
 
         run_req_http_options =
           params |> Map.get(:req_http_options, []) |> normalize_req_http_options()
@@ -877,7 +877,7 @@ defmodule Jido.AI.Reasoning.ReAct.Strategy do
 
     new_state =
       Helpers.apply_to_state(state, [
-        Helpers.set_config_field(:base_tool_context, new_context)
+        Helpers.set_config_field(:base_tool_context, Turn.clear_tool_entry_id(new_context))
       ])
 
     {put_strategy_state(agent, new_state), []}
@@ -2390,7 +2390,7 @@ defmodule Jido.AI.Reasoning.ReAct.Strategy do
         {:error, reason} -> raise ArgumentError, "invalid ReAct tool configuration: #{inspect(reason)}"
       end
 
-    base_tool_context = Map.get(agent.state, :tool_context) || tool_context_opt
+    base_tool_context = Turn.clear_tool_entry_id(Map.get(agent.state, :tool_context) || tool_context_opt)
 
     raw_model = Keyword.get(opts, :model, Map.get(agent.state, :model, @default_model))
     resolved_model = resolve_model_spec(raw_model)
