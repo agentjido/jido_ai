@@ -12,7 +12,7 @@ defmodule Jido.AI.Turn do
   - Optional executed tool results
   """
 
-  alias Jido.AI.{Effects, Error, Observe, ToolAdapter, Usage}
+  alias Jido.AI.{Effects, Error, Observe, ToolAdapter, ToolRegistry, Usage}
   alias Jido.Action.Error.TimeoutError
   alias Jido.Action.Tool, as: ActionTool
   alias ReqLLM.Context
@@ -22,14 +22,14 @@ defmodule Jido.AI.Turn do
   require Logger
 
   @type response_type :: :tool_calls | :final_answer
-  @type tools_map :: %{String.t() => module()}
+  @type tools_map :: ToolRegistry.t()
   @type execute_opts :: [
           timeout: pos_integer() | nil,
-          tools: tools_map() | [module()] | module() | nil,
+          tools: ToolRegistry.input(),
           telemetry_metadata: map()
         ]
   @type execute_result :: {:ok, term(), [term()]} | {:error, term(), [term()]}
-  @type run_opts :: [timeout: pos_integer() | nil, tools: map() | [module()] | module() | nil]
+  @type run_opts :: [timeout: pos_integer() | nil, tools: ToolRegistry.input()]
 
   @default_timeout 30_000
 
@@ -95,7 +95,7 @@ defmodule Jido.AI.Turn do
       content_parts: normalize_content_parts(Map.get(message, :content)),
       thinking_content: normalize_optional_string(classified.thinking),
       reasoning_details: normalize_reasoning_details(Map.get(message, :reasoning_details)),
-      tool_calls: normalize_tool_calls(classified.tool_calls),
+      tool_calls: preserve_argument_errors(classified.tool_calls, ReqLLM.Response.tool_calls(response)),
       usage: normalize_usage(ReqLLM.Response.usage(response)),
       model: Keyword.get(opts, :model, response.model),
       finish_reason: normalize_finish_reason(classified.finish_reason),
@@ -224,7 +224,7 @@ defmodule Jido.AI.Turn do
   @doc """
   Builds a tools map from action modules.
   """
-  @spec build_tools_map(module() | [module()]) :: tools_map()
+  @spec build_tools_map(module() | [module()]) :: %{String.t() => module()}
   def build_tools_map(module) when is_atom(module), do: ToolAdapter.to_action_map(module)
   def build_tools_map(modules) when is_list(modules), do: ToolAdapter.to_action_map(modules)
 
@@ -233,50 +233,46 @@ defmodule Jido.AI.Turn do
   """
   @spec execute(String.t(), map(), map(), execute_opts()) :: execute_result()
   def execute(tool_name, params, context, opts \\ []) when is_binary(tool_name) do
-    context = normalize_context(context)
-    timeout = Keyword.get(opts, :timeout, @default_timeout)
-    exec_opts = opts |> Keyword.delete(:timeout) |> Keyword.delete(:telemetry_metadata)
-    tools = opts |> Keyword.get(:tools, %{}) |> ToolAdapter.to_action_map()
-    telemetry_context = telemetry_context(context, opts)
-    start_time = System.monotonic_time()
-
-    start_execute_telemetry(tool_name, params, telemetry_context)
-
-    result =
-      case Map.fetch(tools, tool_name) do
-        {:ok, module} ->
-          execute_internal(module, tool_name, params, context, timeout, exec_opts)
-
-        :error ->
-          {:error,
-           Error.error_envelope(
-             :not_found,
-             "Tool not found: #{tool_name}",
-             %{tool_name: tool_name},
-             false
-           ), []}
-      end
-
-    finalize_execute_telemetry(tool_name, result, start_time, telemetry_context)
-    result
+    with {:ok, tools} <- ToolRegistry.new(Keyword.get(opts, :tools)) do
+      execute_named(ToolRegistry.fetch(tools, tool_name), tool_name, params, context, opts)
+    else
+      {:error, _} -> {:error, Error.error_envelope(:validation, "Invalid tool registry"), []}
+    end
   end
 
   @doc """
   Executes an action module directly without registry lookup.
   """
   @spec execute_module(module(), map(), map(), execute_opts()) :: execute_result()
-  def execute_module(module, params, context, opts \\ []) do
+  def execute_module(module, params, context, opts \\ []) when is_atom(module) do
+    execute_tool(module.name(), module, params, context, opts)
+  end
+
+  @doc false
+  @spec execute_tool(String.t(), ToolAdapter.tool(), map(), map(), execute_opts()) :: execute_result()
+  def execute_tool(name, tool, params, context, opts) do
+    execute_named({:ok, tool}, name, params, context, opts)
+  end
+
+  defp execute_named(lookup, tool_name, params, context, opts) do
     context = normalize_context(context)
     timeout = Keyword.get(opts, :timeout, @default_timeout)
-    exec_opts = opts |> Keyword.delete(:timeout) |> Keyword.delete(:telemetry_metadata)
+    exec_opts = Keyword.drop(opts, [:timeout, :telemetry_metadata, :tools])
     telemetry_context = telemetry_context(context, opts)
-    tool_name = module.name()
     start_time = System.monotonic_time()
 
     start_execute_telemetry(tool_name, params, telemetry_context)
-    result = execute_internal(module, tool_name, params, context, timeout, exec_opts)
-    finalize_execute_telemetry(tool_name, result, start_time, telemetry_context)
 
+    result =
+      case lookup do
+        {:ok, tool} ->
+          execute_internal(tool, tool_name, params, context, timeout, exec_opts)
+
+        :error ->
+          {:error, Error.error_envelope(:not_found, "Tool not found: #{tool_name}", %{tool_name: tool_name}), []}
+      end
+
+    finalize_execute_telemetry(tool_name, result, start_time, telemetry_context)
     result
   end
 
@@ -379,15 +375,10 @@ defmodule Jido.AI.Turn do
   """
   @spec run_tool_calls([term()], map(), run_opts()) :: {:ok, [tool_result()]}
   def run_tool_calls(tool_calls, context, opts \\ []) when is_list(tool_calls) do
-    tools = resolve_tools(context, opts)
-    timeout = normalize_timeout(Keyword.get(opts, :timeout))
-
-    tool_results =
-      Enum.map(tool_calls, fn tool_call ->
-        run_single_tool(tool_call, context, tools, timeout)
-      end)
-
-    {:ok, tool_results}
+    with {:ok, tools} <- resolve_tools(context, opts) do
+      timeout = normalize_timeout(Keyword.get(opts, :timeout))
+      {:ok, Enum.map(tool_calls, &run_single_tool(&1, context, tools, timeout))}
+    end
   end
 
   @doc """
@@ -573,15 +564,48 @@ defmodule Jido.AI.Turn do
 
   defp normalize_tool_calls(_), do: []
 
+  defp preserve_argument_errors(calls, raw_calls) do
+    invalid =
+      for %{invalid_arguments?: true, id: id, name: name} <- normalize_tool_calls(raw_calls),
+          into: MapSet.new(),
+          do: {id, name}
+
+    Enum.map(normalize_tool_calls(calls), fn call ->
+      if MapSet.member?(invalid, {call.id, call.name}),
+        do: Map.put(call, :invalid_arguments?, true),
+        else: call
+    end)
+  end
+
   defp normalize_tool_call(%{} = tool_call) do
-    %{
+    arguments = extract_tool_call_arguments(tool_call)
+
+    call = %{
       id: normalize_text(extract_tool_call_id(tool_call)),
       name: normalize_text(extract_tool_call_name(tool_call)),
-      arguments: normalize_tool_arguments(extract_tool_call_arguments(tool_call))
+      arguments: normalized_call_arguments(tool_call, arguments)
     }
+
+    if get_field(tool_call, :invalid_arguments?, false) == true or not valid_argument_object?(arguments),
+      do: Map.put(call, :invalid_arguments?, true),
+      else: call
   end
 
   defp normalize_tool_call(other), do: other
+
+  defp valid_argument_object?(arguments) when is_map(arguments), do: not is_struct(arguments)
+
+  defp valid_argument_object?(arguments) when is_binary(arguments) do
+    match?({:ok, %{}}, Jason.decode(arguments))
+  end
+
+  defp valid_argument_object?(_), do: false
+
+  defp normalized_call_arguments(%ReqLLM.ToolCall{} = tool_call, _raw) do
+    tool_call |> ReqLLM.ToolCall.args_map() |> normalize_tool_arguments()
+  end
+
+  defp normalized_call_arguments(_tool_call, raw), do: normalize_tool_arguments(raw)
 
   defp assistant_tool_calls(%__MODULE__{type: :tool_calls, tool_calls: tool_calls}) when is_list(tool_calls),
     do: tool_calls
@@ -623,10 +647,52 @@ defmodule Jido.AI.Turn do
   defp normalize_metadata(%{} = metadata), do: metadata
   defp normalize_metadata(_), do: %{}
 
-  defp execute_internal(module, tool_name, params, context, timeout, exec_opts) do
-    schema = module.schema()
-    normalized_params = normalize_params(params, schema)
+  defp execute_internal(tool, tool_name, params, context, timeout, exec_opts) do
+    context = clear_tool_entry_id(context)
 
+    with :ok <- validate_tool_arguments(tool, tool_name, params) do
+      module = ToolAdapter.action_module(tool)
+      normalized_params = normalize_params(params, module.schema())
+      {context, exec_opts} = prepare_tool_execution(tool, context, exec_opts)
+      execute_action(module, tool_name, normalized_params, context, timeout, exec_opts)
+    end
+  rescue
+    e ->
+      {:error, format_exception(tool_name, e, __STACKTRACE__), []}
+  catch
+    kind, reason ->
+      {:error, format_catch(tool_name, kind, reason), []}
+  end
+
+  @doc false
+  def clear_tool_entry_id(context) when is_map(context), do: Map.drop(context, [:tool_entry_id, "tool_entry_id"])
+
+  @doc false
+  def invalid_tool_arguments(name) do
+    {:error, Error.error_envelope(:validation, "Invalid arguments for tool '#{name}'", %{tool_name: name}), []}
+  end
+
+  defp validate_tool_arguments(module, _name, _params) when is_atom(module), do: :ok
+
+  defp validate_tool_arguments(tool, name, params) when is_map(params) and not is_struct(params) do
+    case ReqLLM.Schema.validate(params, ToolAdapter.parameter_schema(tool)) do
+      {:ok, _} -> :ok
+      {:error, _} -> invalid_tool_arguments(name)
+    end
+  end
+
+  defp validate_tool_arguments(_tool, name, _params), do: invalid_tool_arguments(name)
+
+  defp prepare_tool_execution(module, context, opts) when is_atom(module), do: {context, opts}
+
+  defp prepare_tool_execution(tool, context, opts) do
+    # Exec can log the entire context at debug level. Keep structured spans,
+    # but suppress raw diagnostic logging for calls carrying catalog identity.
+    opts = opts |> Keyword.put_new(:max_retries, 0) |> Keyword.put(:log_level, :warning)
+    {Map.put(context, :tool_entry_id, ToolAdapter.entry_id(tool)), opts}
+  end
+
+  defp execute_action(module, tool_name, normalized_params, context, timeout, exec_opts) do
     # Inject log_level from global Jido observability config if the caller did not
     # specify one explicitly. Without this, Jido.Exec.run defaults to :info, causing
     # :notice-level "Executing ..." log lines on every tool call.
@@ -649,12 +715,6 @@ defmodule Jido.AI.Turn do
       end
 
     apply_effect_policy(result, context)
-  rescue
-    e ->
-      {:error, format_exception(tool_name, e, __STACKTRACE__), []}
-  catch
-    kind, reason ->
-      {:error, format_catch(tool_name, kind, reason), []}
   end
 
   defp format_error(tool_name, %TimeoutError{} = reason) do
@@ -836,24 +896,28 @@ defmodule Jido.AI.Turn do
   defp tool_call_telemetry_metadata(call_id), do: %{call_id: call_id, tool_call_id: call_id}
 
   defp run_single_tool(tool_call, context, tools, timeout) do
-    call_id = normalize_text(extract_tool_call_id(tool_call))
+    call = normalize_tool_call(tool_call)
+    call_id = call.id
     context = normalize_context(context)
     context = if call_id != "", do: Map.put(context, :tool_call_id, call_id), else: context
-    tool_name = normalize_text(extract_tool_call_name(tool_call))
-    arguments = normalize_tool_arguments(extract_tool_call_arguments(tool_call))
+    tool_name = call.name
+    lookup = ToolRegistry.fetch(tools, tool_name)
 
     exec_opts =
-      [tools: tools]
+      []
       |> maybe_add_timeout(timeout)
       |> maybe_put_keyword(:telemetry_metadata, tool_call_telemetry_metadata(call_id))
 
     raw_result =
-      case tool_name do
-        "" ->
+      case {tool_name, lookup, Map.get(call, :invalid_arguments?)} do
+        {"", _, _} ->
           {:error, Error.error_envelope(:validation, "Missing tool name"), []}
 
+        {name, {:ok, tool}, true} when not is_atom(tool) ->
+          invalid_tool_arguments(name)
+
         _ ->
-          execute(tool_name, arguments, context, exec_opts)
+          execute_named(lookup, tool_name, call.arguments, context, exec_opts)
       end
 
     %{
@@ -875,7 +939,7 @@ defmodule Jido.AI.Turn do
         get_in(context, [:agent, :state, :tool_calling, :tools]) ||
         get_in(context, [:plugin_state, :tool_calling, :tools])
 
-    ToolAdapter.to_action_map(tools_input)
+    ToolRegistry.new(tools_input)
   end
 
   defp normalize_timeout(timeout) when is_integer(timeout) and timeout > 0, do: timeout
@@ -1185,16 +1249,14 @@ defmodule Jido.AI.Turn do
   end
 
   defp extract_tool_call_arguments(%ReqLLM.ToolCall{} = tool_call) do
-    ReqLLM.ToolCall.args_map(tool_call)
+    ReqLLM.ToolCall.args_json(tool_call)
   rescue
     _ ->
-      tool_call
-      |> get_field(:arguments, get_field(get_field(tool_call, :function, %{}), :arguments, %{}))
-      |> normalize_tool_arguments()
+      get_field(tool_call, :arguments, get_field(get_field(tool_call, :function, %{}), :arguments))
   end
 
   defp extract_tool_call_arguments(%{} = tool_call) do
-    get_field(tool_call, :arguments, get_field(get_field(tool_call, :function, %{}), :arguments, %{}))
+    get_field(tool_call, :arguments, get_field(get_field(tool_call, :function, %{}), :arguments))
   end
 
   defp normalize_tool_arguments(arguments) when is_map(arguments), do: arguments

@@ -1,7 +1,7 @@
 defmodule Jido.AI.CatalogToolsTest do
   use ExUnit.Case, async: true
 
-  alias Jido.AI.{ToolAdapter, ToolRegistry}
+  alias Jido.AI.{ToolAdapter, ToolRegistry, Turn}
   alias Jido.Action.Catalog.Entry
 
   defmodule SharedAction do
@@ -93,5 +93,42 @@ defmodule Jido.AI.CatalogToolsTest do
 
     assert Enum.map(definitions, & &1.name) == [inventory.name, SharedAction.name()]
     refute Jido.AI.has_tool?(agent, license.name)
+  end
+
+  test "direct calls validate business arguments and own their entry identity", %{entries: [inventory, license]} do
+    context = %{"tool_entry_id" => "spoofed", tool_entry_id: "stale", test_pid: self(), actor: :trusted}
+    tools = [inventory, license, SharedAction]
+    license_id = license.id
+
+    calls = [
+      %{id: "one", name: license.name, arguments: %{"active" => false}},
+      %{id: "two", name: SharedAction.name(), arguments: %{"value" => 0}}
+    ]
+
+    assert {:ok, [%{raw_result: {:ok, _, []}}, %{raw_result: {:ok, _, []}}]} =
+             Turn.run_tool_calls(calls, context, tools: tools)
+
+    assert_receive {:catalog_call, %{"active" => false},
+                    %{tool_entry_id: ^license_id, tool_call_id: "one", actor: :trusted}}
+
+    assert_receive {:catalog_call, %{"value" => 0}, native_context}
+    assert native_context == %{tool_call_id: "two", actor: :trusted}
+
+    assert {:error, %{type: :validation, retryable?: false, details: %{tool_name: "inventory_lookup"}}, []} =
+             Turn.execute("inventory_lookup", %{"active" => false}, context, tools: tools)
+
+    refute_receive {:catalog_call, _, _}
+  end
+
+  test "malformed arguments cannot invoke a tool with an empty-object schema", %{entries: [entry | _]} do
+    entry = %{entry | input_schema: %{"type" => "object", "properties" => %{}}}
+    calls = for raw <- ["not-json", "null", "[]"], do: ReqLLM.ToolCall.new("call", entry.name, raw)
+
+    assert {:ok, results} = Turn.run_tool_calls(calls, %{test_pid: self()}, tools: entry)
+    assert Enum.all?(results, &match?(%{raw_result: {:error, %{type: :validation}, []}}, &1))
+    refute_receive {:catalog_call, _, _}
+
+    assert {:ok, _, []} = Turn.execute(entry.name, %{}, %{test_pid: self()}, tools: entry)
+    assert_receive {:catalog_call, %{}, _}
   end
 end

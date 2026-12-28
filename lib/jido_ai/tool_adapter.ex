@@ -230,11 +230,14 @@ defmodule Jido.AI.ToolAdapter do
     ReqLLM.Tool.new!(
       name: apply_prefix(tool_name, prefix),
       description: description(tool),
-      parameter_schema: build_json_schema(input_schema(tool), strict),
+      parameter_schema: parameter_schema(tool, strict),
       callback: {__MODULE__, :noop_callback},
       strict: strict
     )
   end
+
+  @doc false
+  def parameter_schema(tool, strict \\ false), do: build_json_schema(input_schema(tool), strict)
 
   @doc """
   Normalizes tool input into an action lookup map (`%{name => module}`).
