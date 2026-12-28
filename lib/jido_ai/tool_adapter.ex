@@ -29,17 +29,120 @@ defmodule Jido.AI.ToolAdapter do
       ReqLLM.stream_text(model, messages, tools: tools)
   """
 
+  alias Jido.Action.Catalog.Entry
   alias Jido.Action.Schema, as: ActionSchema
+
+  @type tool :: module() | Entry.t()
+
+  @doc "Returns the tool's model-facing name."
+  @spec name(tool()) :: String.t()
+  def name(%Entry{name: name}), do: name
+  def name(module) when is_atom(module), do: module.name()
+
+  @doc "Returns the local Action module that implements the tool."
+  @spec action_module(tool()) :: module()
+  def action_module(%Entry{module: module}), do: module
+  def action_module(module) when is_atom(module), do: module
+
+  @doc "Returns the public tool description."
+  @spec description(tool()) :: String.t() | nil
+  def description(%Entry{description: description}), do: description
+  def description(module) when is_atom(module), do: module.description()
+
+  @doc "Returns the tool's business input schema."
+  @spec input_schema(tool()) :: term()
+  def input_schema(%Entry{input_schema: schema}), do: schema
+  def input_schema(module) when is_atom(module), do: module.schema()
+
+  @doc "Returns the tool's output schema, when available."
+  @spec output_schema(tool()) :: term()
+  def output_schema(%Entry{output_schema: schema}), do: schema
+
+  def output_schema(module) when is_atom(module) do
+    if function_exported?(module, :output_schema, 0), do: module.output_schema()
+  end
+
+  @doc "Returns the catalog execution identity, or nil for a native Action."
+  @spec entry_id(tool()) :: String.t() | nil
+  def entry_id(%Entry{id: id}), do: id
+  def entry_id(module) when is_atom(module), do: nil
+
+  @doc "Validates an Action module or a trusted catalog entry for use as a tool."
+  @spec validate(term()) :: :ok | {:error, term()}
+  def validate(%Entry{} = entry) do
+    cond do
+      not non_blank_string?(entry.id) ->
+        {:error, {:invalid_catalog_tool, :missing_id}}
+
+      not ReqLLM.Tool.valid_name?(entry.name) ->
+        {:error, {:invalid_catalog_tool, :invalid_name}}
+
+      not non_blank_string?(entry.description) ->
+        {:error, {:invalid_catalog_tool, :missing_description}}
+
+      not executable_action?(entry.module) ->
+        {:error, {:invalid_catalog_tool, :invalid_module}}
+
+      not valid_catalog_schema?(entry.input_schema) ->
+        {:error, {:invalid_catalog_tool, :invalid_input_schema}}
+
+      true ->
+        :ok
+    end
+  end
+
+  def validate(module) when is_atom(module), do: validate_actions([module])
+  def validate(_), do: {:error, :invalid_tools}
+
+  defp non_blank_string?(value), do: is_binary(value) and String.valid?(value) and String.trim(value) != ""
+
+  defp executable_action?(module) do
+    is_atom(module) and validate_action_module(module) == :ok and
+      function_exported?(module, :run, 2) and
+      function_exported?(module, :validate_params, 1) and
+      function_exported?(module, :__action_metadata__, 0)
+  end
+
+  defp valid_catalog_schema?(%{"type" => "object", "properties" => properties} = schema)
+       when is_map(properties) do
+    if json_schema_data?(schema) do
+      case ReqLLM.Schema.validate(%{}, schema) do
+        {:ok, _} -> true
+        {:error, %{tag: :json_schema_validation_failed}} -> true
+        _ -> false
+      end
+    else
+      false
+    end
+  end
+
+  defp valid_catalog_schema?(_), do: false
+
+  # Catalog schemas describe local data. Disallow foreign references and JSV
+  # extensions that could invoke casts when validating a tool call.
+  defp json_schema_data?(value) when is_map(value) and not is_struct(value) do
+    Enum.all?(value, fn
+      {"$ref", "#" <> _ = ref} -> String.valid?(ref)
+      {"$ref", _} -> false
+      {"$dynamicRef", _} -> false
+      {"x-jsv-" <> _, _} -> false
+      {key, child} -> is_binary(key) and String.valid?(key) and json_schema_data?(child)
+    end)
+  end
+
+  defp json_schema_data?(value) when is_list(value), do: Enum.all?(value, &json_schema_data?/1)
+  defp json_schema_data?(value) when is_binary(value), do: String.valid?(value)
+  defp json_schema_data?(value), do: is_number(value) or is_boolean(value) or is_nil(value)
 
   # ============================================================================
   # Action Conversion
   # ============================================================================
 
   @doc """
-  Converts a list of Jido.Action modules into ReqLLM.Tool structs.
+  Converts Action modules and catalog entries into ReqLLM.Tool structs.
 
   The returned tools use a noop callback—they're purely for describing available
-  actions to the LLM. Actual execution happens via `Jido.AI.Directive.ToolExec`.
+  actions to the LLM. Actual execution happens through `Jido.AI.Turn`.
 
   ## Arguments
 
@@ -71,26 +174,16 @@ defmodule Jido.AI.ToolAdapter do
         filter: fn mod -> mod.category() == :math end
       )
   """
-  @spec from_actions([module()], keyword()) :: [ReqLLM.Tool.t()]
+  @spec from_actions([tool()], keyword()) :: [ReqLLM.Tool.t()]
   def from_actions(action_modules, opts \\ [])
 
   def from_actions(action_modules, opts) when is_list(action_modules) do
-    prefix = Keyword.get(opts, :prefix)
     filter_fn = Keyword.get(opts, :filter)
-    explicit_strict = Keyword.fetch(opts, :strict)
 
     tools =
       action_modules
       |> maybe_filter(filter_fn)
-      |> Enum.map(fn module ->
-        strict =
-          case explicit_strict do
-            {:ok, val} -> val
-            :error -> infer_strict?(module)
-          end
-
-        from_action(module, prefix: prefix, strict: strict)
-      end)
+      |> Enum.map(&from_action(&1, Keyword.drop(opts, [:name, :filter])))
 
     # Check for duplicate tool names
     names = Enum.map(tools, & &1.name)
@@ -106,7 +199,7 @@ defmodule Jido.AI.ToolAdapter do
   end
 
   @doc """
-  Converts a single Jido.Action module into a ReqLLM.Tool struct.
+  Converts an Action module or catalog entry into a ReqLLM.Tool struct.
 
   ## Arguments
 
@@ -128,19 +221,16 @@ defmodule Jido.AI.ToolAdapter do
       tool = Jido.AI.ToolAdapter.from_action(MyApp.Actions.Calculator, prefix: "v2_")
       # => %ReqLLM.Tool{name: "v2_calculator", ...}
   """
-  @spec from_action(module(), keyword()) :: ReqLLM.Tool.t()
-  def from_action(action_module, opts \\ [])
-
-  def from_action(action_module, opts) when is_atom(action_module) do
+  @spec from_action(tool(), keyword()) :: ReqLLM.Tool.t()
+  def from_action(tool, opts \\ []) do
     prefix = Keyword.get(opts, :prefix)
-
-    strict =
-      Keyword.get_lazy(opts, :strict, fn -> infer_strict?(action_module) end)
+    tool_name = Keyword.get_lazy(opts, :name, fn -> name(tool) end)
+    strict = Keyword.get_lazy(opts, :strict, fn -> infer_strict?(tool) end)
 
     ReqLLM.Tool.new!(
-      name: apply_prefix(action_module.name(), prefix),
-      description: action_module.description(),
-      parameter_schema: build_json_schema(action_module.schema(), strict),
+      name: apply_prefix(tool_name, prefix),
+      description: description(tool),
+      parameter_schema: build_json_schema(input_schema(tool), strict),
       callback: {__MODULE__, :noop_callback},
       strict: strict
     )
@@ -326,6 +416,8 @@ defmodule Jido.AI.ToolAdapter do
   # Checks for a `strict?/0` callback on the action module, defaulting to false.
   # This callback is not part of the Jido.Action behaviour; it is detected via
   # `function_exported?/3` to keep this adapter decoupled from the action library.
+  defp infer_strict?(%Entry{}), do: false
+
   defp infer_strict?(module) do
     if function_exported?(module, :strict?, 0), do: module.strict?(), else: false
   end
