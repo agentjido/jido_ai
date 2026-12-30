@@ -71,7 +71,8 @@ end
 ## Run Async + Await
 
 ```elixir
-{:ok, pid} = Jido.AgentServer.start(agent: MyApp.MathAgent)
+{:ok, _} = Jido.start()
+{:ok, pid} = Jido.start_agent(Jido.default_instance(), MyApp.MathAgent)
 
 {:ok, req} = MyApp.MathAgent.ask(pid, "What is 19 + 23?")
 {:ok, result} = MyApp.MathAgent.await(req, timeout: 15_000)

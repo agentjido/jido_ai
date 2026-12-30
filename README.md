@@ -51,7 +51,8 @@ defmodule MyApp.MathAgent do
     system_prompt: "Solve accurately. Use tools for arithmetic."
 end
 
-{:ok, pid} = Jido.AgentServer.start(agent: MyApp.MathAgent)
+{:ok, _} = Jido.start()
+{:ok, pid} = Jido.start_agent(Jido.default_instance(), MyApp.MathAgent)
 {:ok, answer} = MyApp.MathAgent.ask_sync(pid, "What is 19 + 23?")
 ```
 
@@ -140,7 +141,8 @@ defmodule MyApp.Agent do
     tools: [MyApp.Actions.Multiply]
 end
 
-{:ok, pid} = Jido.AgentServer.start(agent: MyApp.Agent)
+{:ok, _} = Jido.start()
+{:ok, pid} = Jido.start_agent(Jido.default_instance(), MyApp.Agent)
 
 # Sync convenience path
 {:ok, result} = MyApp.Agent.ask_sync(pid, "What is 15 * 23?")

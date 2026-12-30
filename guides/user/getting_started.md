@@ -61,7 +61,8 @@ defmodule MyApp.WeatherAgent do
     system_prompt: "You are a concise assistant. Use tools when needed."
 end
 
-{:ok, pid} = Jido.AgentServer.start(agent: MyApp.WeatherAgent)
+{:ok, _} = Jido.start()
+{:ok, pid} = Jido.start_agent(Jido.default_instance(), MyApp.WeatherAgent)
 {:ok, answer} = MyApp.WeatherAgent.ask_sync(pid, "Convert 21C to F")
 ```
 
