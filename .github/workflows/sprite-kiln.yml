@@ -1,0 +1,79 @@
+# Managed by sprite-kiln. Use sprite-kiln disconnect to remove this file.
+name: Sprite Kiln
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  statuses: read
+jobs:
+  wake:
+    name: Wake
+    if: github.ref == 'refs/heads/main' && github.actor_id == '84222' && github.triggering_actor == github.actor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - name: Wake Kiln
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::Kiln did not accept this attempt. Run sprite-kiln doctor --live." >&2; exit 1; }
+          deadline=$((SECONDS+52))
+          timeout 20s curl --fail --silent --retry 2 --max-time 8 https://foundry--kiln-controller--default--eboss.sprites.app/status >/dev/null || fail
+          unset START_TOKEN
+          key="$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+          target="https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          api="repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/statuses?per_page=100"
+          while (( SECONDS < deadline )); do
+            if timeout 5s gh api "$api" | jq -e --arg key "$key" --arg target "$target" '
+              any(.[]; .creator.id == 84222 and .context == "sprite-kiln/admission/v1" and
+                .state == "success" and .description == ($key + " success accepted") and
+                .target_url == $target)' >/dev/null; then exit 0; fi
+            sleep 1
+          done
+          fail
+  checks:
+    name: ${{ matrix.role }}
+    needs: wake
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        role: ["test-29-120","test-27-118","test-28-119","test-28-118","dialyzer","quality"]
+    runs-on: "kiln-db1c5672192e-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.role }}"
+    timeout-minutes: 16
+    steps:
+      - name: Run approved check
+        uses: agentjido/github-actions/.github/actions/kiln-check@d38f3a637fac0fc1c86bd47cbed012a3db8195b8
+        with:
+          role: ${{ matrix.role }}
+  summary:
+    name: Summary
+    needs: [wake, checks]
+    if: always() && !cancelled() && needs.wake.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Require successful workload jobs
+        run: test "${{ needs.checks.result }}" = success
+      - name: Wait for the Sprite checks and cleanup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          key="$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT "
+          api="repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/statuses?per_page=100"
+          for attempt in {1..50}; do
+            state=$(gh api "$api" | jq -r --arg key "$key" '
+              [.[] | select(.creator.id == 84222 and .context == "sprite-kiln/ci" and
+              ((.description // "") | startswith($key)))][0].state // ""')
+            case "$state" in
+              success) exit 0 ;;
+              failure|error) exit 1 ;;
+            esac
+            sleep 5
+          done
+          echo "Timed out. Check sprite-kiln status." >&2
+          exit 1
