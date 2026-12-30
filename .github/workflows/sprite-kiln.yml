@@ -21,7 +21,7 @@ jobs:
           set -euo pipefail
           fail() { echo "::error::Kiln did not accept this attempt. Run sprite-kiln doctor --live." >&2; exit 1; }
           deadline=$((SECONDS+52))
-          timeout 20s curl --fail --silent --retry 2 --max-time 8 https://foundry--kiln-controller--default--eboss.sprites.app/status >/dev/null || fail
+          timeout 20s curl --fail --silent --retry 2 --max-time 8 https://http--kiln-controller--default--eboss.sprites.app/status >/dev/null || fail
           unset START_TOKEN
           key="$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
           target="https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
