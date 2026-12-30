@@ -16,9 +16,39 @@ permissions:
   contents: read
 
 jobs:
+  route:
+    name: Select CI
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.triggering_actor == github.actor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      native: ${{ steps.check.outputs.native }}
+    steps:
+      - id: check
+        name: Check the managed workflow at this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          file=sprite-kiln.yml
+          # Disconnect removes the file. Other actors and events always use hosted CI.
+          workflows=$(gh api "$api/contents/.github/workflows?ref=$GITHUB_SHA")
+          jq -e --arg file "$file" 'any(.[]; .name == $file and .type == "file")' <<<"$workflows" >/dev/null || exit 0
+          state=$(gh api "$api/actions/workflows/$file" --jq .state)
+          [[ $state == active ]] || exit 0
+          workflow=$(gh api -H 'Accept: application/vnd.github.raw+json' "$api/contents/.github/workflows/$file?ref=$GITHUB_SHA")
+          gate="    if: github.ref == 'refs/heads/main' && github.actor_id == '$GITHUB_ACTOR_ID' && github.triggering_actor == github.actor"
+          grep -Fxq "$gate" <<<"$workflow" || exit 0
+          echo "native=true" >> "$GITHUB_OUTPUT"
+          printf 'Kiln runs the checks for [this commit](%s/%s/commit/%s). See [Sprite Kiln](%s/%s/actions/workflows/sprite-kiln.yml) for the result.\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" >> "$GITHUB_STEP_SUMMARY"
+
   ci:
     name: CI
-    uses: agentjido/github-actions/.github/workflows/jido-ci.yml@v5
+    needs: route
+    if: "!cancelled() && needs.route.outputs.native != 'true'"
+    uses: agentjido/github-actions/.github/workflows/jido-ci.yml@fa16d77ff51210b52c1c283e96875eb9d5ca668c # v5
     secrets: inherit
     with:
       quality_otp_version: "29"
