@@ -128,6 +128,7 @@ config :req_llm,
 defmodule MyApp.Actions.Multiply do
   use Jido.Action,
     name: "multiply",
+    description: "Multiply two numbers.",
     schema: Zoi.object(%{a: Zoi.integer(), b: Zoi.integer()})
 
   @impl true
