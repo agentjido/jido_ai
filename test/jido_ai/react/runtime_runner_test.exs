@@ -2636,13 +2636,42 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
     assert match?({:ok, _, _}, tool_completed.data.result)
   end
 
+  test "cancellation stops blocked validation before callback dispatch" do
+    config = Config.new(tools: [BlockingValidationTool], tool_timeout_ms: 65_000)
+    observer = self() |> :erlang.pid_to_list() |> List.to_string()
+
+    call =
+      ReAct.PendingToolCall.from_tool_call(%{
+        id: "blocked",
+        name: BlockingValidationTool.name(),
+        arguments: %{"observer" => observer}
+      })
+
+    state =
+      ReAct.State.new("Validate", nil)
+      |> ReAct.State.put_status(:awaiting_tools)
+      |> ReAct.State.put_pending_tools([call])
+
+    runner = Task.async(fn -> ReAct.Runner.stream_from_state(state, config) |> Enum.to_list() end)
+    assert_receive {:blocking_tool, worker}, 1_000
+    monitor = Process.monitor(worker)
+
+    try do
+      send(runner.pid, {:react_stream_cancel, :requested})
+      assert %{kind: :request_cancelled} = List.last(Task.await(runner, 1_000))
+      assert_receive {:DOWN, ^monitor, :process, ^worker, _}, 1_000
+    after
+      send(worker, :release)
+    end
+  end
+
   for {blocking_tool, phase} <- [{BlockingValidationTool, :validation}, {BlockingTool, :callback}] do
     test "bounds blocked tool #{phase} and completes the round with the other tool results" do
       parent = self()
       tool = unquote(blocking_tool)
 
       params =
-        if tool == BlockingValidationTool,
+        if unquote(phase == :validation),
           do: %{"observer" => parent |> :erlang.pid_to_list() |> List.to_string()},
           else: %{}
 

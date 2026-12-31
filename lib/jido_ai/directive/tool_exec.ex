@@ -21,6 +21,10 @@ defmodule Jido.AI.Directive.ToolExec do
      Catalog entries must use name lookup. Their declared timeout is bounded by
      any positive directive timeout and the host's catalog timeout cap.
 
+  A positive native directive timeout covers validation and all Exec retries
+  for one directive attempt. Each directive retry gets a new budget, subject
+  to the inherited deadline.
+
   ## Argument Normalization
 
   LLM tool calls return arguments with string keys (from JSON). The execution
@@ -105,7 +109,7 @@ defimpl Jido.AgentServer.DirectiveExec, for: Jido.AI.Directive.ToolExec do
   alias Jido.AI.Error
   alias Jido.AI.Observe
   alias Jido.AI.Signal
-  alias Jido.AI.{ToolAdapter, ToolInvocation, ToolRegistry}
+  alias Jido.AI.{ToolInvocation, ToolRegistry}
   alias Jido.AI.Turn
   alias Jido.Action.Catalog.Entry
   alias Jido.Tracing.Context, as: TraceContext
@@ -138,7 +142,6 @@ defimpl Jido.AgentServer.DirectiveExec, for: Jido.AI.Directive.ToolExec do
     # Get tools from state (agent's registered actions from skill or strategy)
     {tools, cap} = get_tools_from_state(state)
     {tool, dispatch} = select_dispatch(action_module, tool_name, tools)
-    retry_context = if ToolAdapter.entry_id(tool), do: context, else: %{}
 
     policy =
       ToolInvocation.policy(tool,
@@ -186,11 +189,12 @@ defimpl Jido.AgentServer.DirectiveExec, for: Jido.AI.Directive.ToolExec do
            )
 
            execute = fn exec_opts ->
-             execute_action(dispatch, arguments, context, event_meta, policy.timeout_ms, exec_opts)
+             {attempt_context, opts} = attempt_options(tool, context, policy.timeout_ms, exec_opts)
+             execute_action(dispatch, arguments, attempt_context, event_meta, policy.timeout_ms, opts)
            end
 
            {result, retry_count} =
-             execute_with_retries(task_supervisor, execute, policy, retry_context, event_meta, obs_cfg)
+             execute_with_retries(task_supervisor, execute, policy, context, event_meta, obs_cfg)
 
            duration_ms = System.monotonic_time(:millisecond) - start_ms
 
@@ -314,6 +318,17 @@ defimpl Jido.AgentServer.DirectiveExec, for: Jido.AI.Directive.ToolExec do
         end)
     end
   end
+
+  # Exec owns callback cleanup. Bound its internal retries with one deadline
+  # instead of killing the process that owns a running callback.
+  defp attempt_options(module, context, timeout, opts)
+       when is_atom(module) and is_integer(timeout) and timeout > 0 do
+    context = ToolInvocation.with_deadline(context, timeout)
+    retry? = fn reason -> ToolInvocation.retry_fits_deadline?(0, context) and Jido.Action.Error.retryable?(reason) end
+    {context, Keyword.put(opts, :retryable?, retry?)}
+  end
+
+  defp attempt_options(_tool, context, _timeout, opts), do: {context, opts}
 
   defp execute_attempt(execute, timeout, supervisor) when is_integer(timeout) and timeout > 0 do
     case Turn.guard_validation(supervisor, timeout, execute) do

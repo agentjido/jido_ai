@@ -22,6 +22,7 @@ defmodule Jido.AI.Turn do
 
   @behaviour Jido.Exec.ContextPropagator
   @validation_guard_key {__MODULE__, :validation_guard}
+  @validation_cancel_check_ms 50
   @validating 0
   @handed_off 1
   @expired 2
@@ -276,14 +277,30 @@ defmodule Jido.AI.Turn do
         execute.(context_propagators: propagators ++ [__MODULE__])
       end)
 
-    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
-
-    case Task.yield(task, remaining) || finish_validation_guard(task, phase) do
+    case await_validation(task, phase, deadline, active?) do
       {:exit, _} = result ->
         if :atomics.get(phase, 1) == @expired, do: nil, else: result
 
       result ->
         result
+    end
+  end
+
+  # A blocked validator cannot observe cancellation itself. Check only while
+  # validation owns the task. The atomic handoff protects a concurrent dispatch.
+  defp await_validation(task, phase, deadline, active?) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    cond do
+      :atomics.get(phase, 1) == @handed_off ->
+        Task.yield(task, :infinity)
+
+      remaining <= 0 or not active?.() ->
+        finish_validation_guard(task, phase)
+
+      true ->
+        Task.yield(task, min(remaining, @validation_cancel_check_ms)) ||
+          await_validation(task, phase, deadline, active?)
     end
   end
 
@@ -807,6 +824,23 @@ defmodule Jido.AI.Turn do
 
   defp format_execution_error(name, %Jido.Action.Error.InternalError{} = error, _catalog_module),
     do: catalog_execution_error(name, Jido.Action.Error.retryable?(error))
+
+  # Exec embeds the malformed return value in this diagnostic. It can
+  # contain the entire context. Keep the retry decision independent of text.
+  defp format_execution_error(
+         name,
+         %Jido.Action.Error.ExecutionFailureError{message: "Unexpected return shape: " <> _} = error,
+         _catalog_module
+       ),
+       do: catalog_execution_error(name, Jido.Action.Error.retryable?(error))
+
+  defp format_execution_error(name, %Jido.Action.Error.ExecutionFailureError{} = error, _catalog_module),
+    do: format_error(name, error)
+
+  # An action can return an exception directly, without an Exec wrapper.
+  # Neither Exception.message/1 nor the struct fields are safe to publish.
+  defp format_execution_error(name, error, _catalog_module) when is_exception(error),
+    do: catalog_execution_error(name)
 
   defp format_execution_error(name, reason, _catalog_module), do: format_error(name, reason)
 

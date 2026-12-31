@@ -44,6 +44,12 @@ defmodule Jido.AI.Integration.CatalogToolsTest do
         :exception ->
           Map.fetch!(context, :unconfigured_setting)
 
+        :returned_exception ->
+          {:error, KeyError.exception(key: :unconfigured_setting, term: context)}
+
+        :invalid_result ->
+          {:invalid, context.tool_entry_id}
+
         :business_error ->
           {:error, Jido.Action.Error.execution_error("Task exited: request declined", %{retry: false})}
 
@@ -359,29 +365,31 @@ defmodule Jido.AI.Integration.CatalogToolsTest do
     refute inspect(error) =~ inspect(SharedAction)
   end
 
-  test "an unexpected catalog exception stays private in events and checkpoint history", ctx do
-    entry = %{ctx.inventory | metadata: %{single_attempt: true}}
-    stub_model(self(), [ReqLLM.ToolCall.new("raise", entry.name, ~s({"sku":"ABC"}))])
-    config = Config.new(tools: entry, streaming: false)
-    context = %{test_pid: self(), mode: :exception, internal_setting: "private-fixture-setting"}
-    events = ReAct.stream("Run once", config, context: context) |> Enum.to_list()
+  for mode <- [:exception, :returned_exception, :invalid_result] do
+    test "catalog #{mode} stays private in events and checkpoint history", ctx do
+      entry = %{ctx.inventory | metadata: %{single_attempt: true}}
+      stub_model(self(), [ReqLLM.ToolCall.new("raise", entry.name, ~s({"sku":"ABC"}))])
+      config = Config.new(tools: entry, streaming: false)
+      context = %{test_pid: self(), mode: unquote(mode), internal_setting: "private-fixture-setting"}
+      events = ReAct.stream("Run once", config, context: context) |> Enum.to_list()
 
-    assert_received {:dispatched, _, _, %{tool_entry_id: @inventory_id}, _}
-    refute_received {:dispatched, _, _, _, _}
-    assert_received {:provider, _, _}
-    assert_received {:provider, continuation_messages, _}
-    token = Enum.find_value(events, &checkpoint_token(&1, :after_tools))
-    assert {:ok, payload} = Token.decode(token, config)
-    public = inspect({events, continuation_messages, payload}, limit: :infinity, printable_limit: :infinity)
+      assert_received {:dispatched, _, _, %{tool_entry_id: @inventory_id}, _}
+      refute_received {:dispatched, _, _, _, _}
+      assert_received {:provider, _, _}
+      assert_received {:provider, continuation_messages, _}
+      token = Enum.find_value(events, &checkpoint_token(&1, :after_tools))
+      assert {:ok, payload} = Token.decode(token, config)
+      public = inspect({events, continuation_messages, payload}, limit: :infinity, printable_limit: :infinity)
 
-    for private <- [
-          entry.id,
-          context.internal_setting,
-          inspect(SharedAction),
-          "original_exception",
-          "unconfigured_setting"
-        ] do
-      refute public =~ private
+      for private <- [
+            entry.id,
+            context.internal_setting,
+            inspect(SharedAction),
+            "original_exception",
+            "unconfigured_setting"
+          ] do
+        refute public =~ private
+      end
     end
   end
 

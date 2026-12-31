@@ -1237,23 +1237,14 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
   end
 
   defp run_tool_slot({call, tool, policy} = work, context, active?, supervisor) do
-    budget = Config.tool_budget_ms(policy)
-    deadline = monotonic_ms() + budget
-
-    deadline =
-      case context do
-        %{__jido_deadline_ms__: inherited} when is_integer(inherited) -> min(deadline, inherited)
-        _ -> deadline
-      end
-
-    context = Map.put(context, :__jido_deadline_ms__, deadline)
+    context = ToolInvocation.with_deadline(context, Config.tool_budget_ms(policy))
     context = if call.id != "", do: Map.put(context, :tool_call_id, call.id), else: context
 
     cond do
       not active?.() ->
         nil
 
-      deadline <= monotonic_ms() ->
+      context.__jido_deadline_ms__ <= monotonic_ms() ->
         tool_worker_timeout(work, 0, 0)
 
       true ->

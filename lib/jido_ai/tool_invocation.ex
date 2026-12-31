@@ -141,6 +141,16 @@ defmodule Jido.AI.ToolInvocation do
     end
   end
 
+  @doc false
+  def with_deadline(context, budget) do
+    deadline = System.monotonic_time(:millisecond) + budget
+
+    case context do
+      %{__jido_deadline_ms__: inherited} when is_integer(inherited) and inherited <= deadline -> context
+      _ -> Map.put(context, :__jido_deadline_ms__, deadline)
+    end
+  end
+
   defp limit_to_deadline(timeout, %{__jido_deadline_ms__: deadline}) when is_integer(deadline),
     do: min(timeout, max(0, deadline - System.monotonic_time(:millisecond)))
 

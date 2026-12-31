@@ -223,9 +223,10 @@ of an unresolved round containing such a call with
 checkpoint. Completed rounds can resume normally, and tokens can still be
 inspected without resuming execution.
 
-Cancellation stops queued calls and further ReAct retries. Active calls can
-continue until `Jido.Exec` returns or times out. A timeout does not tell you
-whether the provider committed the operation. These policies do not
+Cancellation stops queued calls, blocked input validation and further ReAct
+retries. Active callbacks can continue until `Jido.Exec` returns or times
+out. A timeout does not tell you whether the provider committed the
+operation. These policies do not
 prevent a model from requesting a new call or a host from replaying an
 enclosing job. Reconcile ambiguous outcomes and deduplicate side effects in
 the host.

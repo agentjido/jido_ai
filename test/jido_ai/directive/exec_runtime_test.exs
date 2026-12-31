@@ -39,7 +39,7 @@ defmodule Jido.AI.Directive.ExecRuntimeTest do
       count = Agent.get_and_update(context.attempts, &{&1, &1 + 1})
 
       cond do
-        context[:hold?] ->
+        count == 0 and context[:hold?] ->
           send(context.test_pid, {:action_worker, self()})
 
           receive do
@@ -586,7 +586,7 @@ defmodule Jido.AI.Directive.ExecRuntimeTest do
 
         attrs =
           if unquote(mode) == :module,
-            do: Map.merge(attrs, %{action_module: IdentityAction, timeout_ms: 100}),
+            do: Map.merge(attrs, %{action_module: IdentityAction, timeout_ms: 1_000}),
             else: attrs
 
         directive = ToolExec.new!(attrs)
@@ -686,7 +686,7 @@ defmodule Jido.AI.Directive.ExecRuntimeTest do
       assert signal.data.result == {:ok, %{value: :ok}, []}
     end
 
-    test "emits timeout error when execution exceeds timeout_ms" do
+    test "a native directive timeout prevents a second dispatch by Exec" do
       supervisor = DirectiveSupport.start_task_supervisor!()
       on_exit(fn -> DirectiveSupport.stop_task_supervisor(supervisor) end)
       attempts = start_supervised!({Agent, fn -> 0 end})
@@ -708,6 +708,7 @@ defmodule Jido.AI.Directive.ExecRuntimeTest do
       assert signal.data.metadata.operation == :tool_execute
       assert_received {:action_worker, worker}
       refute Process.alive?(worker)
+      assert Agent.get(attempts, & &1) == 1
     end
 
     test "an explicit native directive timeout also bounds blocked validation" do

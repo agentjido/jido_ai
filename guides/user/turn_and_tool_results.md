@@ -242,6 +242,10 @@ a non-retryable error on failure. If an enclosing `Jido.Exec` call times out
 before `ExecuteTool` can return that error, its caller still owns the
 enclosing retry policy.
 
+Catalog tools should return a public business error when the model needs
+an explanation. Jido.AI hides unexpected exceptions and invalid callback
+return values. Keep private data out of business error messages and details.
+
 ## Result Envelope Contract
 
 Tool execution envelopes are canonical triples:
