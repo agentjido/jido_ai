@@ -106,8 +106,10 @@ defmodule Jido.AI.ToolRegistry do
           {name, module}
 
         {name, entry} ->
-          {name, ToolAdapter.entry_id(entry), ToolAdapter.action_module(entry), entry.version,
-           ToolAdapter.description(entry), ToolAdapter.input_schema(entry), ToolAdapter.output_schema(entry)}
+          {:catalog_v2, name, ToolAdapter.entry_id(entry), ToolAdapter.action_module(entry), entry.version,
+           ToolAdapter.description(entry), ToolAdapter.input_schema(entry),
+           ToolAdapter.fingerprint_output_schema(entry), ToolAdapter.execution_timeout(entry),
+           ToolAdapter.single_attempt?(entry)}
       end)
 
     :sha256

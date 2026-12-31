@@ -57,10 +57,13 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
     use Jido.Action,
       name: "blocking_validation_tool",
       description: "Waits in parameter validation before the action timeout starts",
-      schema: Zoi.object(%{})
+      schema: Zoi.object(%{observer: Zoi.string()})
 
     @impl true
     def on_before_validate_params(params) do
+      observer = params[:observer] |> String.to_charlist() |> :erlang.list_to_pid()
+      send(observer, {:blocking_tool, self()})
+
       receive do
         :release -> {:ok, params}
       end
@@ -68,6 +71,22 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
 
     @impl true
     def run(_params, _context), do: {:ok, %{}}
+  end
+
+  defmodule BlockingTool do
+    use Jido.Action,
+      name: "blocking_tool",
+      description: "Waits for a release message",
+      schema: Zoi.object(%{})
+
+    @impl true
+    def run(_params, context) do
+      send(context.test_pid, {:blocking_tool, self()})
+
+      receive do
+        :release -> {:ok, %{}}
+      end
+    end
   end
 
   defmodule CalculatorTool do
@@ -2617,54 +2636,99 @@ defmodule Jido.AI.Reasoning.ReAct.RuntimeRunnerTest do
     assert match?({:ok, _, _}, tool_completed.data.result)
   end
 
-  test "reports a tool task timeout and completes the round with the other tool results" do
-    parent = self()
+  test "cancellation stops blocked validation before callback dispatch" do
+    config = Config.new(tools: [BlockingValidationTool], tool_timeout_ms: 65_000)
+    observer = self() |> :erlang.pid_to_list() |> List.to_string()
 
-    Mimic.stub(ReqLLM.Generation, :stream_text, fn model, messages, _opts ->
-      if Enum.any?(messages, &(&1.role == :tool)) do
-        send(parent, {:messages_after_tool_timeout, messages})
-
-        {:ok,
-         responses_stream_response(
-           [ReqLLM.StreamChunk.text("Tool round complete")],
-           %{finish_reason: :stop, usage: %{input_tokens: 2, output_tokens: 1}},
-           model
-         )}
-      else
-        {:ok,
-         responses_stream_response(
-           [
-             ReqLLM.StreamChunk.tool_call("blocking_validation_tool", %{}, %{id: "tc_timeout"}),
-             ReqLLM.StreamChunk.tool_call("calculator", %{"a" => 2, "b" => 3}, %{id: "tc_calculator"})
-           ],
-           %{finish_reason: :tool_calls, usage: %{input_tokens: 5, output_tokens: 3}},
-           model
-         )}
-      end
-    end)
-
-    config =
-      Config.new(%{
-        model: :capable,
-        tools: %{BlockingValidationTool.name() => BlockingValidationTool, CalculatorTool.name() => CalculatorTool},
-        tool_timeout_ms: 100,
-        tool_max_retries: 0
+    call =
+      ReAct.PendingToolCall.from_tool_call(%{
+        id: "blocked",
+        name: BlockingValidationTool.name(),
+        arguments: %{"observer" => observer}
       })
 
-    events = ReAct.stream("Run both tools", config) |> Enum.to_list()
+    state =
+      ReAct.State.new("Validate", nil)
+      |> ReAct.State.put_status(:awaiting_tools)
+      |> ReAct.State.put_pending_tools([call])
 
-    assert [
-             %{tool_call_id: "tc_timeout", data: %{result: {:error, %{type: :timeout}, []}}},
-             %{tool_call_id: "tc_calculator", data: %{result: {:ok, %{result: 5}, []}}}
-           ] = Enum.filter(events, &(&1.kind == :tool_completed))
+    runner = Task.async(fn -> ReAct.Runner.stream_from_state(state, config) |> Enum.to_list() end)
+    assert_receive {:blocking_tool, worker}, 1_000
+    monitor = Process.monitor(worker)
 
-    assert_receive {:messages_after_tool_timeout, messages}
-    assert %{content: content} = Enum.find(messages, &(&1[:tool_call_id] == "tc_timeout"))
-    assert {:ok, %{"ok" => false, "error" => %{"type" => "timeout"}}} = Jason.decode(content)
+    try do
+      send(runner.pid, {:react_stream_cancel, :requested})
+      assert %{kind: :request_cancelled} = List.last(Task.await(runner, 1_000))
+      assert_receive {:DOWN, ^monitor, :process, ^worker, _}, 1_000
+    after
+      send(worker, :release)
+    end
+  end
 
-    assert Enum.any?(events, &(&1.kind == :checkpoint and &1.data.reason == :after_tools))
-    assert %{kind: :request_completed, data: %{result: "Tool round complete", usage: usage}} = List.last(events)
-    assert %{input_tokens: 7, output_tokens: 4} = usage
+  for {blocking_tool, phase} <- [{BlockingValidationTool, :validation}, {BlockingTool, :callback}] do
+    test "bounds blocked tool #{phase} and completes the round with the other tool results" do
+      parent = self()
+      tool = unquote(blocking_tool)
+
+      params =
+        if unquote(phase == :validation),
+          do: %{"observer" => parent |> :erlang.pid_to_list() |> List.to_string()},
+          else: %{}
+
+      Mimic.stub(ReqLLM.Generation, :stream_text, fn model, messages, _opts ->
+        if Enum.any?(messages, &(&1.role == :tool)) do
+          send(parent, {:messages_after_tool_timeout, messages})
+
+          {:ok,
+           responses_stream_response(
+             [ReqLLM.StreamChunk.text("Tool round complete")],
+             %{finish_reason: :stop, usage: %{input_tokens: 2, output_tokens: 1}},
+             model
+           )}
+        else
+          {:ok,
+           responses_stream_response(
+             [
+               ReqLLM.StreamChunk.tool_call(tool.name(), params, %{id: "tc_timeout"}),
+               ReqLLM.StreamChunk.tool_call("calculator", %{"a" => 2, "b" => 3}, %{id: "tc_calculator"})
+             ],
+             %{finish_reason: :tool_calls, usage: %{input_tokens: 5, output_tokens: 3}},
+             model
+           )}
+        end
+      end)
+
+      config =
+        Config.new(%{
+          model: :capable,
+          tools: %{tool.name() => tool, CalculatorTool.name() => CalculatorTool},
+          tool_timeout_ms: 100,
+          tool_max_retries: 0
+        })
+
+      runner = Task.async(fn -> Enum.to_list(ReAct.stream("Run both tools", config, context: %{test_pid: parent})) end)
+      assert_receive {:blocking_tool, worker}, 1_000
+
+      try do
+        events = Task.await(runner, 2_000)
+        refute Process.alive?(worker)
+
+        assert [
+                 %{tool_call_id: "tc_timeout", data: %{result: {:error, %{type: :timeout}, []}}},
+                 %{tool_call_id: "tc_calculator", data: %{result: {:ok, %{result: 5}, []}}}
+               ] = Enum.filter(events, &(&1.kind == :tool_completed))
+
+        assert_receive {:messages_after_tool_timeout, messages}
+        assert %{content: content} = Enum.find(messages, &(&1[:tool_call_id] == "tc_timeout"))
+        assert {:ok, %{"ok" => false, "error" => %{"type" => "timeout"}}} = Jason.decode(content)
+
+        assert Enum.any?(events, &(&1.kind == :checkpoint and &1.data.reason == :after_tools))
+        assert %{kind: :request_completed, data: %{result: "Tool round complete", usage: usage}} = List.last(events)
+        assert %{input_tokens: 7, output_tokens: 4} = usage
+      after
+        send(worker, :release)
+      end
+    end
   end
 
   test "marks only the real load_skill action durable in runtime events" do

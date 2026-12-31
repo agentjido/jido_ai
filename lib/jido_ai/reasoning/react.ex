@@ -69,7 +69,8 @@ defmodule Jido.AI.Reasoning.ReAct do
   def continue(checkpoint_token, config, opts \\ []) when is_binary(checkpoint_token) and is_list(opts) do
     config = build_config(config)
 
-    with {:ok, state, _payload} <- Token.decode_state(checkpoint_token, config) do
+    with {:ok, state, _payload} <- Token.decode_state(checkpoint_token, config),
+         :ok <- State.ensure_replay_safe(state, config) do
       events = Runner.stream_from_state(state, config, opts)
 
       {:ok,

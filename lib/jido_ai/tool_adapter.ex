@@ -70,6 +70,22 @@ defmodule Jido.AI.ToolAdapter do
   def entry_id(%Entry{id: id}), do: id
   def entry_id(module) when is_atom(module), do: nil
 
+  @doc "Returns the entry's per-attempt timeout in milliseconds, if declared."
+  @spec execution_timeout(tool()) :: pos_integer() | nil
+  def execution_timeout(%Entry{timeout: timeout}) when is_integer(timeout) and timeout > 0, do: timeout
+  def execution_timeout(_tool), do: nil
+
+  @doc "Whether the trusted entry prohibits automatic attempts after the first."
+  @spec single_attempt?(tool() | nil) :: boolean()
+  def single_attempt?(%Entry{metadata: %{single_attempt: true}}), do: true
+  def single_attempt?(_tool), do: false
+
+  @doc false
+  def fingerprint_output_schema(tool) do
+    schema = output_schema(tool)
+    if json_data?(schema), do: schema, else: :opaque_output_schema
+  end
+
   @doc "Validates an Action module or a trusted catalog entry for use as a tool."
   @spec validate(term()) :: :ok | {:error, term()}
   def validate(%Entry{} = entry) do
@@ -86,8 +102,14 @@ defmodule Jido.AI.ToolAdapter do
       not executable_action?(entry.module) ->
         {:error, {:invalid_catalog_tool, :invalid_module}}
 
+      not (is_nil(entry.version) or is_binary(entry.version)) ->
+        {:error, {:invalid_catalog_tool, :invalid_version}}
+
       not valid_catalog_schema?(entry.input_schema) ->
         {:error, {:invalid_catalog_tool, :invalid_input_schema}}
+
+      not valid_execution_policy?(entry) ->
+        {:error, {:invalid_catalog_tool, :invalid_execution_policy}}
 
       true ->
         :ok
@@ -96,6 +118,12 @@ defmodule Jido.AI.ToolAdapter do
 
   def validate(module) when is_atom(module), do: validate_actions([module])
   def validate(_), do: {:error, :invalid_tools}
+
+  defp valid_execution_policy?(%Entry{timeout: timeout, metadata: metadata}) do
+    (is_nil(timeout) or (is_integer(timeout) and timeout >= 0)) and
+      is_map(metadata) and not Map.has_key?(metadata, "single_attempt") and
+      is_boolean(Map.get(metadata, :single_attempt, false))
+  end
 
   defp non_blank_string?(value), do: is_binary(value) and String.valid?(value) and String.trim(value) != ""
 

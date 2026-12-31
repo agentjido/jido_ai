@@ -86,6 +86,23 @@ overrides accept catalog entries. The application-side `Jido.AI.list_tools/1`
 can return both modules and entries; use `Jido.AI.ToolAdapter.name/1` for the
 name of either.
 
+To set a timeout and disable automatic retries for a particular catalog tool,
+set `timeout: 65_000` and `metadata: %{single_attempt: true}` when building its
+entry. `timeout` is a per-attempt limit in milliseconds; `nil` and `0` inherit
+the execution path's default. It uses the same `Jido.Exec` execution timeout
+as native Actions, which starts after input validation. ReAct's
+`tool_timeout_ms` supplies the default.
+A host can set `catalog_tool_timeout_cap_ms` on the agent or standalone ReAct
+config to bound catalog timeouts without changing native tool defaults.
+A shorter explicit caller limit or an inherited execution deadline still
+applies.
+
+The atom key `:single_attempt` accepts a boolean. `true` prevents automatic
+retry of the selected call, including after a timeout; `false` or omission
+keeps normal retry behavior. An enclosing agent run or job can still be
+retried by its caller. Use host-side reconciliation and deduplication for
+operations whose outcomes can be uncertain.
+
 ## Tool I/O Boundary
 
 Tool actions may be pure or effectful. In ReAct-style loops, the model calls a

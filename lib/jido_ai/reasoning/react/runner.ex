@@ -11,7 +11,7 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
   alias Jido.AI.Query
   alias Jido.AI.Actions.Skill.LoadSkill
   alias Jido.AI.Reasoning.ReAct.{Config, PendingToolCall, State, Token, ToolSelection}
-  alias Jido.AI.{ToolAdapter, ToolRegistry}
+  alias Jido.AI.{ToolAdapter, ToolInvocation, ToolRegistry}
   alias Jido.AI.Runtime.Event
   alias Jido.AI.Test.ReActScript
   alias Jido.AI.Effects
@@ -26,7 +26,6 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
 
   @cleanup_wait_ms 25
   @stream_control_wait_ms 10
-  @tool_attempt_grace_ms 50
   @openai_websocket_session_key {__MODULE__, :openai_websocket_session}
 
   # Injected as a user message when the agent repeats the exact same tool
@@ -61,15 +60,6 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
   """
   @spec stream_from_state(State.t(), Config.t(), [stream_opt()]) :: Enumerable.t()
   def stream_from_state(%State{} = state, %Config{} = config, opts \\ []) do
-    query = Keyword.get(opts, :query)
-
-    state =
-      case query do
-        q when is_binary(q) and q != "" -> append_query(state, q, opts)
-        q when is_list(q) -> append_query(state, q, opts)
-        _ -> state
-      end
-
     build_stream(state, config, opts, emit_start?: false)
   end
 
@@ -127,8 +117,11 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
       end
 
     try do
-      case State.resolve_tool_selection(state, config) do
-        {:ok, resolved} -> run_loop(resolved, owner, ref, config, context)
+      with {:ok, resolved} <- State.resolve_tool_selection(state, config),
+           :ok <- State.ensure_replay_safe(resolved, config) do
+        resolved = maybe_append_resume_query(resolved, opts, stream_opts)
+        run_loop(resolved, owner, ref, config, context)
+      else
         {:error, reason} -> fail_run(state, owner, ref, config, reason, :checkpoint)
       end
       |> finalize(owner, ref)
@@ -165,6 +158,16 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
       close_openai_websocket_session()
     end
   end
+
+  defp maybe_append_resume_query(state, opts, emit_start?: false) do
+    case opts[:query] do
+      q when is_binary(q) and q != "" -> append_query(state, q, opts)
+      q when is_list(q) -> append_query(state, q, opts)
+      _ -> state
+    end
+  end
+
+  defp maybe_append_resume_query(state, _opts, _stream_opts), do: state
 
   defp run_loop(%State{} = state, owner, ref, %Config{} = config, context) do
     check_cancel!(state, ref)
@@ -368,6 +371,7 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
             {:final_answer, completed}
 
           :graceful ->
+            state = protect_tool_round(state, config, action_calls)
             {state, _token} = emit_checkpoint(state, owner, ref, config, :after_llm)
 
             state =
@@ -379,6 +383,7 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
         end
 
       :none ->
+        state = protect_tool_round(state, config, turn.tool_calls)
         {state, _token} = emit_checkpoint(state, owner, ref, config, :after_llm)
 
         if Turn.needs_tools?(turn) do
@@ -400,6 +405,10 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
 
         {:error, state, reason, :output_validation}
     end
+  end
+
+  defp protect_tool_round(state, config, calls) do
+    %{state | unresolved_single_attempt_round?: State.protected_calls?(state, config, calls)}
   end
 
   defp acknowledge_output_calls(state, owner, ref, calls, result, opts \\ []) do
@@ -872,7 +881,7 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
 
           {results, heartbeat_last_seq} =
             try do
-              results = execute_tool_batch(pending, tool_config, context)
+              results = execute_tool_batch(pending, tool_config, context, owner, ref)
 
               # Synchronously stop the heartbeat and learn the highest seq it
               # allocated, so the runner can resume above that range.
@@ -887,6 +896,11 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
           # greater than every keepalive (preserves unique + monotonic seqs).
           state = State.adopt_seq(state, heartbeat_last_seq)
 
+          case results do
+            {:cancelled, reason} -> throw({:cancelled, state, reason})
+            _ -> :ok
+          end
+
           transformed_results =
             prepared
             |> ordered_tool_results(results)
@@ -894,6 +908,11 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
               {pending_call, result, attempts, duration_ms}, {:ok, acc, context_acc, result_acc} ->
                 case maybe_after_tool_call(agent_module, pending_call, result, interceptor_context) do
                   {outcome, transformed_result} when outcome in [:ok, :reject] ->
+                    tool = Map.get(effective_tools, pending_call.name)
+
+                    transformed_result =
+                      ToolInvocation.restrict_retries(transformed_result, ToolAdapter.single_attempt?(tool))
+
                     refs = durable_tool_result_refs(pending_call.name, transformed_result, tool_config.tools)
                     content = Turn.format_tool_result_content(transformed_result)
 
@@ -937,6 +956,7 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
                 |> State.clear_pending_tools()
                 |> State.inc_iteration()
                 |> Map.put(:context, updated_context)
+                |> Map.put(:unresolved_single_attempt_round?, false)
 
               {state, _token} = emit_checkpoint(state, owner, ref, config, :after_tools)
               {:ok, state, evolve_context_state_snapshot(context, Enum.reverse(completed_results))}
@@ -975,7 +995,7 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
   defp prepare_tool_call(pending, tool_call, agent_module, context, tools) do
     case ToolRegistry.fetch(tools, pending.name) do
       {:ok, tool} ->
-        if not is_atom(tool) and tool_call_field(tool_call, :invalid_arguments?, false) == true do
+        if ToolAdapter.entry_id(tool) != nil and tool_call_field(tool_call, :invalid_arguments?, false) == true do
           {:ok, %{pending | status: :rejected, result: Turn.invalid_tool_arguments(pending.name)}}
         else
           resolved = tool_call_from_pending(%{pending | action_module: ToolAdapter.action_module(tool)})
@@ -1177,89 +1197,149 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
 
   defp delete_in_path(map, _path), do: map
 
-  defp execute_tool_batch(pending, %Config{tool_exec: tool_exec} = config, context) do
-    timeout_ms = normalize_timeout(tool_exec[:timeout_ms])
-    max_retries = normalize_retry_count(tool_exec[:max_retries])
-    backoff_ms = normalize_backoff(tool_exec[:retry_backoff_ms])
-    task_timeout_ms = (timeout_ms + @tool_attempt_grace_ms) * (max_retries + 1) + backoff_ms * max_retries
+  defp execute_tool_batch([], _config, _context, _owner, ref), do: tool_batch_result([], ref)
 
-    pending
-    |> Task.async_stream(
-      fn call -> execute_tool_with_retries(call, config, context) end,
-      ordered: true,
-      max_concurrency: tool_exec.concurrency,
-      timeout: task_timeout_ms,
-      on_timeout: :kill_task,
-      zip_input_on_exit: true
-    )
-    |> Enum.map(fn
-      {:ok, result} ->
-        result
+  defp execute_tool_batch(pending, %Config{tools: tools, tool_exec: tool_exec} = config, context, owner, ref) do
+    work =
+      Enum.map(pending, fn call ->
+        tool = Map.get(tools, call.name)
+        {call, tool, Config.tool_policy(tool, tool_exec)}
+      end)
 
-      {:exit, {call, :timeout}} ->
-        error =
-          Error.error_envelope(
-            :timeout,
-            "Tool execution timed out",
-            %{tool_name: call.name, timeout_ms: task_timeout_ms},
-            true
-          )
+    coordinator = self()
+    cancelled = :atomics.new(1, [])
+    active? = fn -> :atomics.get(cancelled, 1) == 0 and Process.alive?(coordinator) end
+    supervisor = Jido.Exec.Supervisors.task_supervisor([])
 
-        # The worker did not report an attempt count. Record one attempt.
-        {call, {:error, error, []}, 1, task_timeout_ms}
+    # Keep the batch alive on cancellation so active Exec calls can reap their callbacks.
+    batch =
+      Task.Supervisor.async_nolink(supervisor, fn ->
+        work
+        |> Task.async_stream(
+          fn item ->
+            result = run_tool_slot(item, context, active?, supervisor)
 
-      {:exit, {call, reason}} ->
-        reason = inspect(reason)
-        Logger.error("tool task failure", reason: reason)
-        error = Error.error_envelope(:task_exit, "Tool task exited", %{tool_name: call.name, reason: reason})
-        {call, {:error, error, []}, 1, 0}
-    end)
+            if config.stream_timeout_ms == 0 and active?.(), do: notify_progress(owner, ref)
+            result
+          end,
+          ordered: true,
+          max_concurrency: tool_exec.concurrency,
+          timeout: :infinity
+        )
+        |> Enum.map(fn {:ok, result} -> result end)
+      end)
+
+    await_tool_batch(batch, ref, cancelled)
   end
 
-  defp execute_tool_with_retries(%PendingToolCall{} = pending_call, %Config{} = config, context) do
-    context = if pending_call.id != "", do: Map.put(context, :tool_call_id, pending_call.id), else: context
+  defp run_tool_slot({call, nil, _policy}, _context, _active?, _supervisor) do
+    {call, {:error, %{type: :unknown_tool, message: "Tool '#{call.name}' not found"}, []}, 1, 0}
+  end
 
-    case ToolRegistry.fetch(config.tools, pending_call.name) do
-      {:ok, tool} ->
-        do_execute_tool_with_retries(pending_call, tool, config, context, 1)
+  defp run_tool_slot({call, tool, policy} = work, context, active?, supervisor) do
+    context = ToolInvocation.with_deadline(context, Config.tool_budget_ms(policy))
+    context = if call.id != "", do: Map.put(context, :tool_call_id, call.id), else: context
 
-      :error ->
-        {pending_call, {:error, %{type: :unknown_tool, message: "Tool '#{pending_call.name}' not found"}, []}, 1, 0}
+    cond do
+      not active?.() ->
+        nil
+
+      context.__jido_deadline_ms__ <= monotonic_ms() ->
+        tool_worker_timeout(work, 0, 0)
+
+      true ->
+        opts = [
+          timeout: policy.timeout_ms,
+          max_retries: 0,
+          telemetry_metadata: %{
+            call_id: call.id,
+            tool_call_id: call.id,
+            tool_interceptor: context[:agent_module]
+          }
+        ]
+
+        execute = fn guard_opts -> safe_execute_tool(call, tool, context, guard_opts ++ opts) end
+        execute_tool_with_retries(work, context, active?, supervisor, execute, 1)
     end
   end
 
-  defp do_execute_tool_with_retries(%PendingToolCall{} = pending_call, tool, %Config{} = config, context, attempt) do
-    start_ms = System.monotonic_time(:millisecond)
-    timeout_ms = normalize_timeout(config.tool_exec[:timeout_ms])
-
-    telemetry_metadata = %{
-      call_id: pending_call.id,
-      tool_call_id: pending_call.id,
-      tool_interceptor: context[:agent_module]
-    }
-
-    result =
-      safe_execute_tool(pending_call, tool, context,
-        timeout: timeout_ms,
-        max_retries: 0,
-        telemetry_metadata: telemetry_metadata
+  defp tool_worker_timeout({call, _tool, policy}, budget, attempt) do
+    error =
+      Error.error_envelope(
+        :timeout,
+        "Tool execution timed out",
+        %{tool_name: call.name, timeout_ms: budget},
+        not policy.single_attempt?
       )
 
-    duration_ms = max(System.monotonic_time(:millisecond) - start_ms, 0)
-    max_retries = normalize_retry_count(config.tool_exec[:max_retries])
-    backoff_ms = normalize_backoff(config.tool_exec[:retry_backoff_ms])
+    {call, {:error, error, []}, attempt, budget}
+  end
 
-    case Error.retryable?(result) and attempt <= max_retries do
-      true ->
-        case backoff_ms > 0 do
-          true -> Process.sleep(backoff_ms)
-          _ -> :ok
+  defp await_tool_batch(%Task{ref: task_ref} = batch, ref, cancelled) do
+    receive do
+      {^task_ref, results} ->
+        Task.ignore(batch)
+        tool_batch_result(results, ref)
+
+      {:react_cancel, ^ref, reason} ->
+        :atomics.put(cancelled, 1, 1)
+        Task.ignore(batch)
+        {:cancelled, reason}
+
+      {:DOWN, ^task_ref, :process, _pid, reason} ->
+        exit(reason)
+    end
+  end
+
+  defp tool_batch_result(results, ref) do
+    receive do
+      {:react_cancel, ^ref, reason} -> {:cancelled, reason}
+    after
+      0 -> results
+    end
+  end
+
+  defp tool_worker_error({call, tool, _policy}, reason, attempt) do
+    details = %{tool_name: call.name}
+
+    details =
+      if is_nil(ToolAdapter.entry_id(tool)) do
+        reason = inspect(reason)
+        Logger.error("tool task failure", reason: reason)
+        Map.put(details, :reason, reason)
+      else
+        details
+      end
+
+    error = Error.error_envelope(:task_exit, "Tool task exited", details)
+    {call, {:error, error, []}, attempt, 0}
+  end
+
+  defp execute_tool_with_retries({call, _tool, policy} = work, context, active?, supervisor, execute, attempt) do
+    start_ms = monotonic_ms()
+    remaining = max(context.__jido_deadline_ms__ - start_ms, 0)
+
+    case Turn.guard_validation(supervisor, remaining, execute, active?) do
+      {:ok, result} ->
+        duration_ms = max(monotonic_ms() - start_ms, 0)
+
+        retry? =
+          attempt <= policy.max_retries and Error.retryable?(result) and active?.() and
+            ToolInvocation.retry_fits_deadline?(policy.retry_backoff_ms, context)
+
+        if retry? and policy.retry_backoff_ms > 0, do: Process.sleep(policy.retry_backoff_ms)
+
+        if retry? and active?.() and ToolInvocation.retry_fits_deadline?(0, context) do
+          execute_tool_with_retries(work, context, active?, supervisor, execute, attempt + 1)
+        else
+          {call, result, attempt, duration_ms}
         end
 
-        do_execute_tool_with_retries(pending_call, tool, config, context, attempt + 1)
+      nil ->
+        tool_worker_timeout(work, remaining, attempt)
 
-      _ ->
-        {pending_call, result, attempt, duration_ms}
+      {:exit, reason} ->
+        tool_worker_error(work, reason, attempt)
     end
   end
 
@@ -2168,20 +2248,15 @@ defmodule Jido.AI.Reasoning.ReAct.Runner do
     Turn.execute_tool(call.name, tool, call.arguments, context, opts)
   rescue
     error ->
-      {:error, %{type: :exception, error: Exception.message(error), exception_type: error.__struct__}, []}
+      if is_nil(ToolAdapter.entry_id(tool)),
+        do: {:error, %{type: :exception, error: Exception.message(error), exception_type: error.__struct__}, []},
+        else: {:error, Error.error_envelope(:execution_error, "Tool execution failed", %{tool_name: call.name}), []}
   catch
     kind, reason ->
-      {:error, %{type: :caught, kind: kind, error: inspect(reason)}, []}
+      if is_nil(ToolAdapter.entry_id(tool)),
+        do: {:error, %{type: :caught, kind: kind, error: inspect(reason)}, []},
+        else: {:error, Error.error_envelope(:execution_error, "Tool execution failed", %{tool_name: call.name}), []}
   end
-
-  defp normalize_timeout(value) when is_integer(value) and value > 0, do: value
-  defp normalize_timeout(_), do: 15_000
-
-  defp normalize_retry_count(value) when is_integer(value) and value >= 0, do: value
-  defp normalize_retry_count(_), do: 0
-
-  defp normalize_backoff(value) when is_integer(value) and value >= 0, do: value
-  defp normalize_backoff(_), do: 0
 
   defp now_ms, do: System.system_time(:millisecond)
   defp monotonic_ms, do: System.monotonic_time(:millisecond)

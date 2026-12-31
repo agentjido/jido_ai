@@ -18,6 +18,12 @@ defmodule Jido.AI.Directive.ToolExec do
 
   2. **Name lookup**: When `action_module` is nil, runtime resolves the tool name
      against the current strategy/plugin tool map and executes via `Jido.AI.Turn`.
+     Catalog entries must use name lookup. Their declared timeout is bounded by
+     any positive directive timeout and the host's catalog timeout cap.
+
+  A positive native directive timeout covers validation and all Exec retries
+  for one directive attempt. Each directive retry gets a new budget, subject
+  to the inherited deadline.
 
   ## Argument Normalization
 
@@ -103,7 +109,9 @@ defimpl Jido.AgentServer.DirectiveExec, for: Jido.AI.Directive.ToolExec do
   alias Jido.AI.Error
   alias Jido.AI.Observe
   alias Jido.AI.Signal
+  alias Jido.AI.{ToolInvocation, ToolRegistry}
   alias Jido.AI.Turn
+  alias Jido.Action.Catalog.Entry
   alias Jido.Tracing.Context, as: TraceContext
 
   def exec(directive, _input_signal, state) do
@@ -132,7 +140,17 @@ defimpl Jido.AgentServer.DirectiveExec, for: Jido.AI.Directive.ToolExec do
     task_supervisor = Jido.AI.Directive.Helpers.get_task_supervisor(state)
 
     # Get tools from state (agent's registered actions from skill or strategy)
-    tools = get_tools_from_state(state)
+    {tools, cap} = get_tools_from_state(state)
+    {tool, dispatch} = select_dispatch(action_module, tool_name, tools)
+
+    policy =
+      ToolInvocation.policy(tool,
+        default_timeout_ms: 30_000,
+        timeout_ms: timeout_ms,
+        catalog_tool_timeout_cap_ms: cap,
+        max_retries: max_retries,
+        retry_backoff_ms: retry_backoff_ms
+      )
 
     # Capture parent trace context before spawning
     parent_trace_ctx = TraceContext.get()
@@ -170,20 +188,13 @@ defimpl Jido.AgentServer.DirectiveExec, for: Jido.AI.Directive.ToolExec do
              event_meta
            )
 
+           execute = fn exec_opts ->
+             {attempt_context, opts} = attempt_options(tool, context, policy.timeout_ms, exec_opts)
+             execute_action(dispatch, arguments, attempt_context, event_meta, policy.timeout_ms, opts)
+           end
+
            {result, retry_count} =
-             execute_with_retries(
-               task_supervisor,
-               action_module,
-               tool_name,
-               arguments,
-               context,
-               tools,
-               timeout_ms,
-               max_retries,
-               retry_backoff_ms,
-               event_meta,
-               obs_cfg
-             )
+             execute_with_retries(task_supervisor, execute, policy, context, event_meta, obs_cfg)
 
            duration_ms = System.monotonic_time(:millisecond) - start_ms
 
@@ -275,109 +286,99 @@ defimpl Jido.AgentServer.DirectiveExec, for: Jido.AI.Directive.ToolExec do
     end
   end
 
-  defp execute_with_retries(
-         task_supervisor,
-         action_module,
-         tool_name,
-         arguments,
-         context,
-         tools,
-         timeout_ms,
-         max_retries,
-         retry_backoff_ms,
-         event_meta,
-         obs_cfg
-       ) do
-    0..max_retries
-    |> Enum.reduce_while({{:error, Error.error_envelope(:executor, "uninitialized error"), []}, 0}, fn attempt, _acc ->
-      if attempt > 0 do
-        maybe_emit(obs_cfg, Observe.tool(:retry), %{duration_ms: 0, retry_count: attempt}, event_meta)
+  defp execute_with_retries(supervisor, execute, policy, retry_context, event_meta, obs_cfg) do
+    tool_name = event_meta.tool_name
 
-        if retry_backoff_ms > 0, do: Process.sleep(retry_backoff_ms)
-      end
+    cond do
+      is_integer(policy.timeout_ms) and policy.timeout_ms > 0 and not ToolInvocation.valid_timer?(policy.timeout_ms) ->
+        {{:error, Error.error_envelope(:validation, "Unsupported tool timeout", %{tool_name: tool_name}), []}, 0}
 
-      result =
-        execute_attempt(
-          task_supervisor,
-          action_module,
-          tool_name,
-          arguments,
-          context,
-          tools,
-          timeout_ms,
-          event_meta
-        )
+      policy.max_retries > 0 and not ToolInvocation.valid_timer?(policy.retry_backoff_ms) ->
+        {{:error, Error.error_envelope(:validation, "Unsupported retry backoff", %{tool_name: tool_name}), []}, 0}
 
-      case result do
-        {:ok, _, _} = ok ->
-          {:halt, {ok, attempt}}
+      true ->
+        0..policy.max_retries
+        |> Enum.reduce_while(nil, fn attempt, _acc ->
+          if attempt > 0 do
+            maybe_emit(obs_cfg, Observe.tool(:retry), %{duration_ms: 0, retry_count: attempt}, event_meta)
+            if policy.retry_backoff_ms > 0, do: Process.sleep(policy.retry_backoff_ms)
+          end
 
-        {:error, error, _effects} ->
-          retryable? = Error.retryable?(error)
+          result =
+            execute_attempt(execute, policy.timeout_ms, supervisor)
+            |> normalize_result(tool_name)
+            |> ToolInvocation.restrict_retries(policy.single_attempt?)
 
-          if retryable? and attempt < max_retries do
+          if attempt < policy.max_retries and Error.retryable?(result) and
+               ToolInvocation.retry_fits_deadline?(policy.retry_backoff_ms, retry_context) do
             {:cont, {result, attempt}}
           else
             {:halt, {result, attempt}}
           end
-      end
-    end)
-  end
-
-  defp execute_attempt(
-         task_supervisor,
-         action_module,
-         tool_name,
-         arguments,
-         context,
-         tools,
-         timeout_ms,
-         event_meta
-       ) do
-    if is_integer(timeout_ms) and timeout_ms > 0 do
-      task =
-        Task.Supervisor.async_nolink(task_supervisor, fn ->
-          execute_action(action_module, tool_name, arguments, context, tools, event_meta, timeout_ms)
         end)
-
-      try do
-        case Task.yield(task, timeout_ms) || Task.shutdown(task, :brutal_kill) do
-          {:ok, result} ->
-            normalize_result(result, tool_name)
-
-          {:exit, _reason} ->
-            {:error, Error.error_envelope(:timeout, "Tool execution timed out", %{timeout_ms: timeout_ms}, true), []}
-
-          nil ->
-            {:error, Error.error_envelope(:timeout, "Tool execution timed out", %{timeout_ms: timeout_ms}, true), []}
-        end
-      after
-        Process.demonitor(task.ref, [:flush])
-      end
-    else
-      execute_action(action_module, tool_name, arguments, context, tools, event_meta, timeout_ms)
-      |> normalize_result(tool_name)
     end
   end
 
-  defp execute_action(action_module, tool_name, arguments, context, tools, event_meta, timeout_ms) do
+  # Exec owns callback cleanup. Bound its internal retries with one deadline
+  # instead of killing the process that owns a running callback.
+  defp attempt_options(module, context, timeout, opts)
+       when is_atom(module) and is_integer(timeout) and timeout > 0 do
+    context = ToolInvocation.with_deadline(context, timeout)
+    retry? = fn reason -> ToolInvocation.retry_fits_deadline?(0, context) and Jido.Action.Error.retryable?(reason) end
+    {context, Keyword.put(opts, :retryable?, retry?)}
+  end
+
+  defp attempt_options(_tool, context, _timeout, opts), do: {context, opts}
+
+  defp execute_attempt(execute, timeout, supervisor) when is_integer(timeout) and timeout > 0 do
+    case Turn.guard_validation(supervisor, timeout, execute) do
+      {:ok, result} ->
+        result
+
+      _timeout_or_exit ->
+        {:error, Error.error_envelope(:timeout, "Tool execution timed out", %{timeout_ms: timeout}, true), []}
+    end
+  end
+
+  defp execute_attempt(execute, _timeout, _supervisor), do: execute.([])
+
+  defp select_dispatch(nil, tool_name, tools) do
+    with {:ok, registry} <- ToolRegistry.new(tools),
+         {:ok, tool} <- ToolRegistry.fetch(registry, tool_name) do
+      {tool, &Turn.execute_tool(tool_name, tool, &1, &2, &3)}
+    else
+      :error -> {nil, &Turn.execute(tool_name, &1, &2, &3)}
+      {:error, _} -> {nil, &Turn.execute(tool_name, &1, &2, Keyword.put(&3, :tools, tools))}
+    end
+  end
+
+  defp select_dispatch(action_module, tool_name, tools) do
+    if catalog_binding?(tools, tool_name) do
+      {nil,
+       fn _arguments, _context, _opts ->
+         {:error, Error.error_envelope(:validation, "Catalog tools must be executed by name", %{tool_name: tool_name}),
+          []}
+       end}
+    else
+      {action_module, &Turn.execute_module(action_module, &1, &2, &3)}
+    end
+  end
+
+  defp catalog_binding?(%Entry{name: name}, name), do: true
+  defp catalog_binding?(%Entry{}, _name), do: false
+  defp catalog_binding?(tools, name) when is_map(tools), do: match?(%Entry{}, Map.get(tools, name))
+  defp catalog_binding?(tools, name) when is_list(tools), do: Enum.any?(tools, &match?(%Entry{name: ^name}, &1))
+  defp catalog_binding?(_tools, _name), do: false
+
+  defp execute_action(dispatch, arguments, context, event_meta, timeout_ms, exec_opts) do
+    tool_name = event_meta.tool_name
     timeout_opts = if is_integer(timeout_ms) and timeout_ms > 0, do: [timeout: timeout_ms], else: []
 
     try do
       telemetry_metadata = turn_telemetry_metadata(event_meta, context)
+      opts = [telemetry_metadata: telemetry_metadata] ++ timeout_opts ++ exec_opts
 
-      case action_module do
-        nil ->
-          Turn.execute(
-            tool_name,
-            arguments,
-            context,
-            [tools: tools, telemetry_metadata: telemetry_metadata] ++ timeout_opts
-          )
-
-        module when is_atom(module) ->
-          Turn.execute_module(module, arguments, context, [telemetry_metadata: telemetry_metadata] ++ timeout_opts)
-      end
+      dispatch.(arguments, context, opts)
     rescue
       e ->
         {:error,
@@ -405,25 +406,10 @@ defimpl Jido.AgentServer.DirectiveExec, for: Jido.AI.Directive.ToolExec do
   end
 
   defp normalize_result({:ok, result, effects}, _tool_name), do: {:ok, result, List.wrap(effects)}
-  defp normalize_result({:ok, result}, _tool_name), do: {:ok, result, []}
 
   defp normalize_result({:error, reason, effects}, tool_name) do
     {:error, Error.normalize(reason, :execution_error, "Tool execution failed", %{tool_name: tool_name}),
      List.wrap(effects)}
-  end
-
-  defp normalize_result({:error, reason}, tool_name) do
-    {:error, Error.normalize(reason, :execution_error, "Tool execution failed", %{tool_name: tool_name}), []}
-  end
-
-  defp normalize_result(other, tool_name) do
-    {:error,
-     Error.error_envelope(
-       :executor,
-       "Unexpected tool execution result: #{inspect(other)}",
-       %{tool_name: tool_name, result: inspect(other)},
-       false
-     ), []}
   end
 
   defp maybe_emit(obs_cfg, event, measurements, metadata) do
@@ -488,14 +474,22 @@ defimpl Jido.AgentServer.DirectiveExec, for: Jido.AI.Directive.ToolExec do
   end
 
   defp get_tools_from_state(state) when is_map(state) do
-    # Check for tools in strategy config first (ReAct pattern)
-    case get_in(state, [:__strategy__, :config, :actions_by_name]) do
-      tools when is_map(tools) and map_size(tools) > 0 ->
-        tools
+    config = get_in(state, [:__strategy__, :config]) || %{}
+    fallback = state[:tools] || get_in(state, [:tool_calling, :tools]) || %{}
 
-      _ ->
-        # Fall back to direct tools key or tool_calling skill state
-        state[:tools] || get_in(state, [:tool_calling, :tools]) || %{}
-    end
+    tools =
+      case config[:actions_by_name] do
+        tools when is_map(tools) and map_size(tools) > 0 -> tools
+        tools when is_map(tools) -> native_fallback(fallback)
+        _ -> fallback
+      end
+
+    {tools, config[:catalog_tool_timeout_cap_ms]}
   end
+
+  # Keep the legacy native fallback without restoring absent catalog grants.
+  defp native_fallback(%Entry{}), do: %{}
+  defp native_fallback(tools) when is_map(tools), do: Map.reject(tools, fn {_, tool} -> match?(%Entry{}, tool) end)
+  defp native_fallback(tools) when is_list(tools), do: Enum.reject(tools, &match?(%Entry{}, &1))
+  defp native_fallback(tool), do: tool
 end

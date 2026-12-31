@@ -28,15 +28,41 @@ defmodule Jido.AI.Integration.CatalogToolsTest do
       visible_context = Map.take(context, [:state, :tool_context, "tool_entry_id"])
       send(context.test_pid, {:dispatched, self(), params, identity, visible_context})
 
+      if context[:report_budget?] do
+        send(context.test_pid, {:catalog_budget, context.__jido_deadline_ms__ - System.monotonic_time(:millisecond)})
+      end
+
       case context[:mode] do
         :hold ->
           receive do
             :release -> {:ok, %{"accepted" => true}}
           end
 
+        :task_exit ->
+          Process.exit(self(), :kill)
+
+        :exception ->
+          Map.fetch!(context, :unconfigured_setting)
+
+        :returned_exception ->
+          {:error, KeyError.exception(key: :unconfigured_setting, term: context)}
+
+        :invalid_result ->
+          {:invalid, context.tool_entry_id}
+
+        :business_error ->
+          {:error, Jido.Action.Error.execution_error("Task exited: request declined", %{retry: false})}
+
         _ ->
           {:ok, %{"accepted" => true}}
       end
+    end
+  end
+
+  defmodule RetryableAfterHook do
+    def after_tool_call(_call, _result, _context) do
+      error = %{type: :timeout, message: "After hook result", details: %{}, retryable?: true}
+      {:ok, {:error, error, [%Jido.Agent.StateOp.SetState{attrs: %{finished: true}}]}}
     end
   end
 
@@ -49,7 +75,17 @@ defmodule Jido.AI.Integration.CatalogToolsTest do
     @impl true
     def run(params, context) do
       send(context.test_pid, {:native, params, Map.take(context, [:tool_entry_id, "tool_entry_id"])})
-      {:ok, %{"count" => params.count}}
+
+      case context[:native_attempts] do
+        nil ->
+          {:ok, %{"count" => params.count}}
+
+        counter ->
+          case Agent.get_and_update(counter, &{&1, &1 + 1}) do
+            0 -> {:error, Jido.Action.Error.timeout_error("Retry the native tool")}
+            _ -> {:ok, %{"count" => params.count}}
+          end
+      end
     end
   end
 
@@ -58,6 +94,7 @@ defmodule Jido.AI.Integration.CatalogToolsTest do
       name: "catalog_tools_test_agent",
       tools: [NativeAction],
       streaming: false,
+      catalog_tool_timeout_cap_ms: 20_000,
       tool_max_retries: 0
 
     @impl true
@@ -218,15 +255,198 @@ defmodule Jido.AI.Integration.CatalogToolsTest do
     refute inspect(metadata) =~ "private-routing"
   end
 
-  test "in-flight replacement keeps the old identity and other agents stay isolated", ctx do
+  test "an agent applies its host cap without treating the native default as a ceiling", ctx do
+    entry = %{ctx.inventory | timeout: 65_000, metadata: %{single_attempt: true}}
+    {:ok, pid} = start_agent(%{ctx | inventory: entry})
+
+    assert {:ok, request} = ask_inventory(pid, "Use the catalog cap", test_pid: self(), report_budget?: true)
+    assert {:ok, "Finished"} = CatalogAgent.await(request, timeout: 5_000)
+    assert_receive {:catalog_budget, remaining}
+    assert remaining in 19_000..20_000
+    assert {:ok, server} = Jido.AgentServer.state(pid)
+
+    assert %{tool_timeout_ms: 15_000, tool_max_retries: 0, catalog_tool_timeout_cap_ms: 20_000} =
+             AI.get_strategy_config(server.agent)
+  end
+
+  test "a mixed batch gives each execution slot its own budget and preserves native retries", ctx do
+    owner = self()
+    native_attempts = start_supervised!({Agent, fn -> 0 end})
+    long = %{ctx.inventory | timeout: 1_500, metadata: %{single_attempt: true}}
+
+    short = %{ctx.license | timeout: 40, metadata: %{single_attempt: true}}
+
+    stub_model(owner, [
+      ReqLLM.ToolCall.new("long", long.name, ~s({"sku":"ABC"})),
+      ReqLLM.ToolCall.new("short", short.name, ~s({"active":false})),
+      ReqLLM.ToolCall.new("native", NativeAction.name(), ~s({"count":0}))
+    ])
+
+    config =
+      Config.new(
+        tools: [long, short, NativeAction],
+        streaming: false,
+        tool_timeout_ms: 100,
+        tool_max_retries: 1,
+        tool_retry_backoff_ms: 20,
+        tool_concurrency: 2
+      )
+
+    runner =
+      Task.async(fn ->
+        ReAct.run("Mixed budgets", config, context: %{test_pid: owner, mode: :hold, native_attempts: native_attempts})
+      end)
+
+    assert_receive {:dispatched, action, %{"sku" => "ABC"}, %{tool_entry_id: @inventory_id}, _}, 1_000
+    assert_receive {:dispatched, short_worker, %{"active" => false}, %{tool_entry_id: @license_id}, _}, 1_000
+    short_monitor = Process.monitor(short_worker)
+    assert_receive {:DOWN, ^short_monitor, :process, ^short_worker, _}, 450
+
+    assert_receive {:native, %{count: 0}, identity}, 450
+    assert identity == %{}
+    assert_receive {:native, %{count: 0}, %{}}, 300
+    # Release the long call after the old shared 320ms watchdog would have fired.
+    refute_receive {:dispatched, _, _, _, _}, 350
+    send(action, :release)
+
+    assert %{result: "Finished", trace: trace} = Task.await(runner, 2_000)
+
+    assert [
+             %{tool_call_id: "long", data: %{attempts: 1, result: {:ok, _, []}}},
+             %{tool_call_id: "short", data: %{attempts: 1, result: {:error, %{type: :timeout, retryable?: false}, []}}},
+             %{tool_call_id: "native", data: %{attempts: 2, result: {:ok, _, []}}}
+           ] = Enum.filter(trace, &(&1.kind == :tool_completed))
+  end
+
+  test "cancelling a tool round prevents queued calls and retries while Exec reaps the active callback", ctx do
+    owner = self()
+    first = %{ctx.inventory | timeout: 500}
+    second = %{ctx.license | timeout: 5_000, metadata: %{single_attempt: true}}
+
+    stub_model(owner, [
+      ReqLLM.ToolCall.new("first", first.name, ~s({"sku":"ABC"})),
+      ReqLLM.ToolCall.new("queued", second.name, ~s({"active":false}))
+    ])
+
+    config = Config.new(tools: [first, second], streaming: false, tool_concurrency: 1, tool_max_retries: 2)
+
+    runner =
+      Task.async(fn ->
+        ReAct.stream("Cancel this batch", config, context: %{test_pid: owner, mode: :hold}) |> Enum.to_list()
+      end)
+
+    assert_receive {:dispatched, action, _, %{tool_entry_id: @inventory_id}, _}, 1_000
+    monitor = Process.monitor(action)
+
+    try do
+      send(runner.pid, {:react_stream_cancel, :requested})
+      assert %{kind: :request_cancelled} = List.last(Task.await(runner, 1_000))
+      assert_receive {:DOWN, ^monitor, :process, ^action, _}, 1_000
+      refute_receive {:dispatched, _, _, _, _}, 150
+    after
+      send(action, :release)
+    end
+  end
+
+  test "a marked catalog task exit is not replayed or exposed in tool errors", ctx do
+    entry = %{ctx.inventory | metadata: %{single_attempt: true}}
+    stub_model(self(), [ReqLLM.ToolCall.new("exit", entry.name, ~s({"sku":"ABC"}))])
+    config = Config.new(tools: entry, streaming: false, tool_max_retries: 2, tool_retry_backoff_ms: 50)
+    run = ReAct.run("Run once", config, context: %{test_pid: self(), mode: :task_exit})
+
+    assert_received {:dispatched, _, _, %{tool_entry_id: @inventory_id}, _}
+    refute_received {:dispatched, _, _, _, _}
+
+    assert [%{data: %{attempts: 1, result: {:error, error, []}}}] =
+             Enum.filter(run.trace, &(&1.kind == :tool_completed))
+
+    assert %{type: :execution_error, retryable?: false, details: %{tool_name: "inventory_lookup"}} = error
+    refute inspect(error) =~ "private-routing"
+    refute inspect(error) =~ inspect(SharedAction)
+  end
+
+  for mode <- [:exception, :returned_exception, :invalid_result] do
+    test "catalog #{mode} stays private in events and checkpoint history", ctx do
+      entry = %{ctx.inventory | metadata: %{single_attempt: true}}
+      stub_model(self(), [ReqLLM.ToolCall.new("raise", entry.name, ~s({"sku":"ABC"}))])
+      config = Config.new(tools: entry, streaming: false)
+      context = %{test_pid: self(), mode: unquote(mode), internal_setting: "private-fixture-setting"}
+      events = ReAct.stream("Run once", config, context: context) |> Enum.to_list()
+
+      assert_received {:dispatched, _, _, %{tool_entry_id: @inventory_id}, _}
+      refute_received {:dispatched, _, _, _, _}
+      assert_received {:provider, _, _}
+      assert_received {:provider, continuation_messages, _}
+      token = Enum.find_value(events, &checkpoint_token(&1, :after_tools))
+      assert {:ok, payload} = Token.decode(token, config)
+      public = inspect({events, continuation_messages, payload}, limit: :infinity, printable_limit: :infinity)
+
+      for private <- [
+            entry.id,
+            context.internal_setting,
+            inspect(SharedAction),
+            "original_exception",
+            "unconfigured_setting"
+          ] do
+        refute public =~ private
+      end
+    end
+  end
+
+  test "a catalog business error with an exit-looking message does not replay", ctx do
+    stub_model(self(), [ReqLLM.ToolCall.new("business", ctx.inventory.name, ~s({"sku":"ABC"}))])
+    config = Config.new(tools: ctx.inventory, streaming: false, tool_max_retries: 2, tool_retry_backoff_ms: 0)
+    run = ReAct.run("Run once", config, context: %{test_pid: self(), mode: :business_error})
+
+    assert_received {:dispatched, _, _, _, _}
+    refute_received {:dispatched, _, _, _, _}
+
+    assert [%{data: %{attempts: 1, result: {:error, error, []}}}] =
+             Enum.filter(run.trace, &(&1.kind == :tool_completed))
+
+    assert %{message: "Task exited: request declined", retryable?: false} = error
+  end
+
+  test "a marked result stays non-retryable after interception and keeps its allowed effects", ctx do
+    entry = %{ctx.inventory | metadata: %{single_attempt: true}}
+    stub_model(self(), [ReqLLM.ToolCall.new("hook", entry.name, ~s({"sku":"ABC"}))])
+    config = Config.new(tools: entry, streaming: false, tool_max_retries: 2)
+    run = ReAct.run("Run once", config, context: %{test_pid: self(), agent_module: RetryableAfterHook})
+
+    assert_received {:dispatched, _, _, _, _}
+    refute_received {:dispatched, _, _, _, _}
+    [completed] = Enum.filter(run.trace, &(&1.kind == :tool_completed))
+
+    assert %{
+             attempts: 1,
+             result: {:error, %{retryable?: false}, [%Jido.Agent.StateOp.SetState{attrs: %{finished: true}}]}
+           } =
+             completed.data
+
+    assert_received {:provider, _, _}
+    assert_received {:provider, continuation_messages, _}
+    tool_message = Enum.find(continuation_messages, &(&1.role == :tool))
+    assert %{content: content} = tool_message
+    assert %{"error" => %{"retryable?" => false}} = Jason.decode!(content)
+  end
+
+  test "in-flight replacement keeps the selected identity and budget, with per-agent isolation", ctx do
     {:ok, first} = start_agent(ctx)
     other = %{ctx.inventory | id: "private-routing:other:inventory:1"}
     {:ok, second} = start_agent(%{ctx | inventory: other})
-    replacement = %{ctx.inventory | id: "private-routing:instance-42:inventory:2"}
+
+    replacement = %{
+      ctx.inventory
+      | id: "private-routing:instance-42:inventory:2",
+        timeout: 2_000,
+        metadata: %{single_attempt: true}
+    }
 
     assert {:error, {:tool_name_collision, "inventory_lookup"}} = AI.register_tool(first, replacement)
-    assert {:ok, request} = ask_inventory(first, "old invocation", test_pid: self(), mode: :hold)
+    assert {:ok, request} = ask_inventory(first, "old invocation", test_pid: self(), mode: :hold, report_budget?: true)
     assert_receive {:dispatched, action, %{"sku" => "ABC"}, %{tool_entry_id: @inventory_id}, _}, 2_000
+    assert_receive {:catalog_budget, old_remaining}
+    assert old_remaining in 14_000..15_000
     assert {:ok, _} = AI.register_tool(first, replacement, replace: true)
 
     assert {:ok, other_request} = ask_inventory(second, "other agent", test_pid: self())
@@ -236,9 +456,11 @@ defmodule Jido.AI.Integration.CatalogToolsTest do
 
     send(action, :release)
     assert {:ok, "Finished"} = CatalogAgent.await(request, timeout: 5_000)
-    assert {:ok, later} = ask_inventory(first, "new invocation", test_pid: self())
+    assert {:ok, later} = ask_inventory(first, "new invocation", test_pid: self(), report_budget?: true)
     replacement_id = replacement.id
     assert_receive {:dispatched, _, _, %{tool_entry_id: ^replacement_id}, _}, 2_000
+    assert_receive {:catalog_budget, new_remaining}
+    assert new_remaining in 1_000..2_000
     assert {:ok, "Finished"} = CatalogAgent.await(later, timeout: 5_000)
   end
 
@@ -395,6 +617,66 @@ defmodule Jido.AI.Integration.CatalogToolsTest do
     assert {:error, :token_config_mismatch} = ReAct.continue(token, %{config | tools: %{}})
   end
 
+  test "a marked after-LLM or pending checkpoint cannot replay a mixed round", ctx do
+    inventory = %{ctx.inventory | timeout: 2_000, metadata: %{single_attempt: true, private: fn -> self() end}}
+    native = ReqLLM.ToolCall.new("native", NativeAction.name(), ~s({"count":0}))
+
+    stub_model(self(), [ReqLLM.ToolCall.new("protected", inventory.name, ~s({"sku":"ABC"})), native])
+
+    config = Config.new(tools: [inventory, NativeAction], streaming: false)
+    events = ReAct.stream("Run once", config, context: %{test_pid: self()}) |> Enum.to_list()
+    assert_received {:dispatched, _, _, %{tool_entry_id: @inventory_id}, _}
+    assert_received {:native, _, %{}}
+
+    before_tools = Enum.find_value(events, &checkpoint_token(&1, :after_llm))
+    after_tools = Enum.find_value(events, &checkpoint_token(&1, :after_tools))
+    assert {:ok, unresolved, payload} = Token.decode_state(before_tools, config)
+    assert unresolved.pending_tool_calls == []
+    assert unresolved.unresolved_single_attempt_round?
+    refute inspect(payload) =~ "private-routing"
+    refute inspect(payload) =~ "#Function"
+
+    assert {:ok, _} = ReAct.collect(before_tools, config, run_until_terminal?: false)
+    assert {:ok, _} = Token.mark_cancelled(before_tools, config, :requested)
+
+    assert {:error, :single_attempt_reconciliation_required} =
+             ReAct.continue(before_tools, config, query: "Try again", context: %{test_pid: self()})
+
+    pending = %ReAct.PendingToolCall{name: inventory.name, id: "in-flight", arguments: %{"sku" => "ABC"}}
+
+    state = %{
+      unresolved
+      | status: :awaiting_tools,
+        pending_tool_calls: [pending],
+        unresolved_single_attempt_round?: false
+    }
+
+    assert {:error, :single_attempt_reconciliation_required} = ReAct.continue(Token.issue(state, config), config)
+
+    for saved <- [unresolved, state, %{state | status: :cancelled}] do
+      events =
+        ReAct.stream_from_state(saved, config, query: "Try again", context: %{test_pid: self()}) |> Enum.to_list()
+
+      assert %{kind: :request_failed, data: %{error: :single_attempt_reconciliation_required}} = List.last(events)
+    end
+
+    for replacement <- [%{inventory | timeout: 2_001}, %{inventory | metadata: %{single_attempt: false}}] do
+      assert {:error, :token_config_mismatch} =
+               ReAct.continue(before_tools, %{config | tools: Map.put(config.tools, inventory.name, replacement)})
+    end
+
+    capped = put_in(config.tool_exec.catalog_tool_timeout_cap_ms, 500)
+    assert {:error, :token_config_mismatch} = ReAct.continue(before_tools, capped)
+
+    assert {:ok, resumed} = ReAct.continue(after_tools, config, context: %{test_pid: self()})
+    assert %{result: "Finished"} = ReAct.collect_stream(resumed.events)
+    refute_received {:dispatched, _, _, _, _}
+    refute_received {:native, _, _}
+  end
+
+  defp checkpoint_token(%{kind: :checkpoint, data: %{reason: reason, token: token}}, reason), do: token
+  defp checkpoint_token(_event, _reason), do: nil
+
   test "state maps preserve empty and partial selections and reject replaced entries", ctx do
     config = Config.new(tools: [ctx.inventory, ctx.license], max_iterations: 1, tool_max_retries: 0)
     pending = %ReAct.PendingToolCall{name: ctx.inventory.name, id: "stock", arguments: %{"sku" => "ABC"}}
@@ -433,13 +715,15 @@ defmodule Jido.AI.Integration.CatalogToolsTest do
       Config.new(
         tools: [ctx.inventory],
         tool_max_retries: 0,
-        tool_timeout_ms: 30,
+        tool_timeout_ms: 1_000,
         llm_opts: react_llm_opts(script)
       )
 
-    result = ReAct.run("Timeout invocation", config, context: %{test_pid: self(), mode: :hold})
+    context = %{test_pid: self(), mode: :hold, __jido_deadline_ms__: System.monotonic_time(:millisecond) + 250}
+    result = ReAct.run("Timeout invocation", config, context: context)
 
-    assert_received {:dispatched, _, _, %{tool_entry_id: @inventory_id}, _}
+    assert_received {:dispatched, timed_out_worker, _, %{tool_entry_id: @inventory_id}, _}
+    refute Process.alive?(timed_out_worker)
     refute_received {:dispatched, _, _, _, _}
 
     assert Enum.any?(

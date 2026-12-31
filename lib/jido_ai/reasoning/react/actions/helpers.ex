@@ -28,6 +28,7 @@ defmodule Jido.AI.Reasoning.ReAct.Actions.Helpers do
       stream_timeout_ms: Map.get(params, :stream_timeout_ms, Map.get(params, :stream_receive_timeout_ms)),
       tool_heartbeat_ms: params[:tool_heartbeat_ms],
       tool_timeout_ms: params[:tool_timeout_ms],
+      catalog_tool_timeout_cap_ms: context[:catalog_tool_timeout_cap_ms],
       tool_max_retries: params[:tool_max_retries],
       tool_retry_backoff_ms: params[:tool_retry_backoff_ms],
       tool_concurrency: params[:tool_concurrency],

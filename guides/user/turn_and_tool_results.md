@@ -218,9 +218,33 @@ tool's schema and identity:
 
 `Turn` validates the arguments against the entry's input schema, then passes
 its opaque ID as `context.tool_entry_id` to the compiled Action. The ID is
-reserved by Jido.AI and cannot be supplied by the caller's context. Direct
-catalog calls do not inherit Jido.Exec retries, and `execute_module/4` remains
-the module-only path.
+reserved by Jido.AI and cannot be supplied by the caller's context.
+`execute_module/4` remains the module-only path. Both paths prepare a
+`Jido.Instruction` and use `Jido.Exec` to run the compiled Action. Named
+catalog calls additionally validate the entry's business schema and inject
+the selected entry's identity.
+
+With a positive `Entry.timeout`, named execution uses that per-attempt budget
+unless a shorter `timeout:` option, `catalog_tool_timeout_cap_ms:` option, or
+inherited execution deadline applies. With no entry timeout, a supplied
+`timeout:` sets the per-attempt budget; the default is 30 seconds. The
+`ExecuteTool` Action still supplies a 30-second ceiling when its `timeout`
+argument is omitted.
+
+Direct catalog calls default to zero Exec retries. For unmarked entries,
+explicit `max_retries:` and `backoff:` use the normal Exec policy. Native
+direct calls continue to inherit Exec's retry defaults when omitted. The
+per-attempt timeout covers Action execution after input validation; it does
+not bound validation or retry backoff. `Jido.Exec` checks any inherited
+deadline before dispatch. Work already dispatched can outlive a timeout. With
+`metadata: %{single_attempt: true}`, Jido.AI forces zero retries and returns
+a non-retryable error on failure. If an enclosing `Jido.Exec` call times out
+before `ExecuteTool` can return that error, its caller still owns the
+enclosing retry policy.
+
+Catalog tools should return a public business error when the model needs
+an explanation. Jido.AI hides unexpected exceptions and invalid callback
+return values. Keep private data out of business error messages and details.
 
 ## Result Envelope Contract
 

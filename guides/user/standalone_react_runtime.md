@@ -117,7 +117,7 @@ These three timeout settings have separate purposes:
 Set the HTTP timeout and native timeout to match the required response wait.
 Increasing the caller's event timeout does not change the native timeout.
 An explicit cancellation emits `:request_cancelled`. A consumer halt, such
-as `Enum.take/2`, stops owned work without emitting a timeout failure.
+as `Enum.take/2`, requests cancellation without emitting a timeout failure.
 
 ### Live Timeout Acceptance Test
 
@@ -198,15 +198,38 @@ Actions still permit transformers to supply native modules.
 Checkpoints store names and a fingerprint for selections that include catalog
 entries. Native-only selections retain the module map used in v2.5. Resume
 with the same trusted configuration. Removing or replacing a selected catalog
-entry prevents the pending call from running. Use signed continuation tokens
+entry or changing its execution policy prevents the pending call from running.
+Catalog tokens issued before per-entry policy fingerprinting must be renewed
+from a new run; native-only token fingerprints are unchanged. Use signed continuation tokens
 for storage outside the application. Only load state maps from trusted sources.
 Check current authorization again on every invocation, including after resume.
 
-For external calls that can have side effects, set `tool_max_retries: 0`.
-Cancellation ends the ReAct request but may leave already-dispatched work
-running. A timeout likewise does not tell you whether the provider committed
-the operation. Reconcile ambiguous outcomes and deduplicate side effects in
-the host when the same business operation can be requested again.
+`Entry.timeout` overrides the `tool_timeout_ms` default for the selected entry
+when positive. A host `catalog_tool_timeout_cap_ms` and a shorter inherited
+execution deadline still apply. Parallel calls have separate execution budgets
+and use the same `Jido.Exec` callback timeout as native Actions. ReAct also
+bounds blocked validation with a worker budget that starts when a call takes
+an execution slot. ReAct owns retries and waits `tool_retry_backoff_ms`
+between attempts; each attempt runs with zero inner Exec retries. The
+automatic runtime idle timeout accounts for catalog budgets; explicit idle
+timeouts and public heartbeats keep their settings. ReAct rejects timer values
+outside the range supported by the runtime.
+
+For an external call that should not be automatically retried, set
+`metadata: %{single_attempt: true}` on its entry. This leaves native siblings
+and unmarked entries on the configured retry policy. ReAct rejects continuation
+of an unresolved round containing such a call with
+`:single_attempt_reconciliation_required`, including from the `:after_llm`
+checkpoint. Completed rounds can resume normally, and tokens can still be
+inspected without resuming execution.
+
+Cancellation stops queued calls, blocked input validation and further ReAct
+retries. Active callbacks can continue until `Jido.Exec` returns or times
+out. A timeout does not tell you whether the provider committed the
+operation. These policies do not
+prevent a model from requesting a new call or a host from replaying an
+enclosing job. Reconcile ambiguous outcomes and deduplicate side effects in
+the host.
 
 ## Parallel Tool Ordering
 
@@ -542,7 +565,8 @@ that stop at the terminal event can retain the final checkpoint token.
 - `tool_choice` default: `:auto`
 - `llm_opts` default: `[]`
 - `req_http_options` default: `[]`
-- `tool_timeout_ms` default: `15_000`
+- `tool_timeout_ms` default: `15_000` (used when no entry timeout is declared)
+- `catalog_tool_timeout_cap_ms` default: `nil` (optional per-attempt ceiling for catalog tools)
 - `tool_max_retries` default: `1`
 - `tool_retry_backoff_ms` default: `200`
 - `tool_concurrency` default: `4`

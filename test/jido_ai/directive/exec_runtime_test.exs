@@ -15,12 +15,48 @@ defmodule Jido.AI.Directive.ExecRuntimeTest do
       description: "Reports Action invocation identity",
       schema: Zoi.object(%{})
 
+    @impl true
+    def on_before_validate_params(%{observer: _} = params) do
+      observer = params.observer |> String.to_charlist() |> :erlang.list_to_pid()
+      send(observer, {:directive_validation, self()})
+
+      receive do
+        :release -> {:ok, params}
+      end
+    end
+
+    def on_before_validate_params(params), do: {:ok, params}
+
+    @impl true
     def run(_params, context) do
       send(context.test_pid, {:action_identity, context.tool_call_id})
 
-      case Agent.get_and_update(context.attempts, &{&1, &1 + 1}) do
-        0 -> {:error, :transient_error}
-        _ -> {:ok, Map.take(context, [:tool_call_id, :call_id, :origin])}
+      if context[:tool_entry_id] do
+        remaining = context.__jido_deadline_ms__ - System.monotonic_time(:millisecond)
+        send(context.test_pid, {:catalog_dispatch, context.tool_entry_id, remaining})
+      end
+
+      count = Agent.get_and_update(context.attempts, &{&1, &1 + 1})
+
+      cond do
+        count == 0 and context[:hold?] ->
+          send(context.test_pid, {:action_worker, self()})
+
+          receive do
+            :release -> {:ok, %{}}
+          end
+
+        context[:business_error?] ->
+          {:error, Jido.Action.Error.execution_error("Task exited: request declined", %{retry: false})}
+
+        count == 0 and is_map_key(context, :retryable_timeout) ->
+          {:error, Jido.Action.Error.timeout_error("Retry via Exec")}
+
+        count == 0 ->
+          {:error, :transient_error}
+
+        true ->
+          {:ok, Map.take(context, [:tool_call_id, :call_id, :origin])}
       end
     end
   end
@@ -458,7 +494,113 @@ defmodule Jido.AI.Directive.ExecRuntimeTest do
   end
 
   describe "ToolExec DirectiveExec" do
+    test "named catalog execution honors the selected entry and never retries a marked failure" do
+      supervisor = DirectiveSupport.start_task_supervisor!()
+      on_exit(fn -> DirectiveSupport.stop_task_supervisor(supervisor) end)
+      attempts = start_supervised!({Agent, fn -> 0 end})
+
+      entry =
+        Jido.Action.Catalog.Entry.from_module!(IdentityAction,
+          id: "private:directive",
+          name: "named_catalog_tool",
+          timeout: 65_000,
+          metadata: %{single_attempt: true}
+        )
+
+      config = %{actions_by_name: %{entry.name => entry}, catalog_tool_timeout_cap_ms: 20_000}
+      state = DirectiveSupport.state_with_supervisor(supervisor, %{__strategy__: %{config: config}})
+
+      attrs = %{
+        id: "named",
+        tool_name: entry.name,
+        context: %{test_pid: self(), attempts: attempts, tool_entry_id: "spoof"},
+        timeout_ms: 10_000,
+        max_retries: 3
+      }
+
+      assert {:async, nil, ^state} = DirectiveExec.exec(ToolExec.new!(attrs), nil, state)
+      assert_receive {:catalog_dispatch, "private:directive", remaining}, 1_000
+      assert remaining in 9_000..10_000
+      completed = DirectiveSupport.assert_signal_cast("ai.tool.result")
+      assert {:error, %{retryable?: false}, []} = completed.data.result
+      refute inspect(completed.data.result) =~ entry.id
+      assert Agent.get(attempts, & &1) == 1
+
+      directive = ToolExec.new!(Map.put(attrs, :action_module, IdentityAction))
+      assert {:async, nil, ^state} = DirectiveExec.exec(directive, nil, state)
+      rejected = DirectiveSupport.assert_signal_cast("ai.tool.result")
+      assert {:error, %{type: :validation}, []} = rejected.data.result
+      assert Agent.get(attempts, & &1) == 1
+
+      state =
+        DirectiveSupport.state_with_supervisor(supervisor, %{
+          tools: %{entry.name => entry},
+          __strategy__: %{config: %{actions_by_name: %{}}}
+        })
+
+      assert {:async, nil, ^state} = DirectiveExec.exec(ToolExec.new!(attrs), nil, state)
+      excluded = DirectiveSupport.assert_signal_cast("ai.tool.result")
+      assert {:error, %{type: :not_found}, []} = excluded.data.result
+      assert Agent.get(attempts, & &1) == 1
+    end
+
+    test "named catalog execution does not retry public business errors that resemble task exits" do
+      supervisor = DirectiveSupport.start_task_supervisor!()
+      on_exit(fn -> DirectiveSupport.stop_task_supervisor(supervisor) end)
+      attempts = start_supervised!({Agent, fn -> 0 end})
+      entry = Jido.Action.Catalog.Entry.from_module!(IdentityAction, name: "unmarked_catalog_tool")
+      state = DirectiveSupport.state_with_supervisor(supervisor, %{tools: %{entry.name => entry}})
+
+      directive =
+        ToolExec.new!(%{
+          id: "business",
+          tool_name: entry.name,
+          context: %{test_pid: self(), attempts: attempts, business_error?: true},
+          max_retries: 2
+        })
+
+      assert {:async, nil, ^state} = DirectiveExec.exec(directive, nil, state)
+      completed = DirectiveSupport.assert_signal_cast("ai.tool.result")
+      assert {:error, %{message: "Task exited: request declined", retryable?: false}, []} = completed.data.result
+      assert Agent.get(attempts, & &1) == 1
+    end
+
     for mode <- [:module, :lookup] do
+      test "inherits Exec retries with zero native directive retries through #{mode} dispatch" do
+        previous = Application.fetch_env(:jido_action, :default_max_retries)
+        Application.put_env(:jido_action, :default_max_retries, 1)
+
+        on_exit(fn ->
+          case previous do
+            {:ok, value} -> Application.put_env(:jido_action, :default_max_retries, value)
+            :error -> Application.delete_env(:jido_action, :default_max_retries)
+          end
+        end)
+
+        supervisor = DirectiveSupport.start_task_supervisor!()
+        on_exit(fn -> DirectiveSupport.stop_task_supervisor(supervisor) end)
+        attempts = start_supervised!({Agent, fn -> 0 end})
+        context = %{test_pid: self(), attempts: attempts, retryable_timeout: true}
+
+        attrs = %{id: "native-inherited", tool_name: IdentityAction.name(), context: context}
+
+        attrs =
+          if unquote(mode) == :module,
+            do: Map.merge(attrs, %{action_module: IdentityAction, timeout_ms: 1_000}),
+            else: attrs
+
+        directive = ToolExec.new!(attrs)
+        state = DirectiveSupport.state_with_supervisor(supervisor, %{tools: %{IdentityAction.name() => IdentityAction}})
+
+        assert directive.max_retries == 0
+        assert {:async, nil, ^state} = DirectiveExec.exec(directive, nil, state)
+
+        assert %{data: %{result: {:ok, %{tool_call_id: "native-inherited"}, []}}} =
+                 DirectiveSupport.assert_signal_cast("ai.tool.result")
+
+        assert Agent.get(attempts, & &1) == 2
+      end
+
       test "passes stable native identity to a real Action across retries through #{mode} dispatch" do
         supervisor = DirectiveSupport.start_task_supervisor!()
         on_exit(fn -> DirectiveSupport.stop_task_supervisor(supervisor) end)
@@ -492,7 +634,7 @@ defmodule Jido.AI.Directive.ExecRuntimeTest do
         assert context == %{origin: :test, tool_call_id: "tool_ok"}
         assert get_in(opts, [:telemetry_metadata, :tool_call_id]) == "tool_ok"
         assert get_in(opts, [:telemetry_metadata, :call_id]) == "tool_ok"
-        {:ok, %{value: 8}}
+        {:ok, %{value: 8}, []}
       end)
 
       directive =
@@ -526,7 +668,7 @@ defmodule Jido.AI.Directive.ExecRuntimeTest do
         # Without threading, Turn falls back to its own 30s default and can
         # kill an action whose directive granted a larger budget.
         assert Keyword.get(opts, :timeout) == 120_000
-        {:ok, %{value: :ok}}
+        {:ok, %{value: :ok}, []}
       end)
 
       directive =
@@ -544,21 +686,18 @@ defmodule Jido.AI.Directive.ExecRuntimeTest do
       assert signal.data.result == {:ok, %{value: :ok}, []}
     end
 
-    test "emits timeout error when execution exceeds timeout_ms" do
+    test "a native directive timeout prevents a second dispatch by Exec" do
       supervisor = DirectiveSupport.start_task_supervisor!()
       on_exit(fn -> DirectiveSupport.stop_task_supervisor(supervisor) end)
-
-      Mimic.stub(Jido.AI.Turn, :execute_module, fn _module, _params, _context, _opts ->
-        Process.sleep(50)
-        {:ok, %{slow: true}}
-      end)
+      attempts = start_supervised!({Agent, fn -> 0 end})
 
       directive =
         ToolExec.new!(%{
           id: "tool_timeout",
-          tool_name: "dummy",
-          action_module: DummyAction,
-          timeout_ms: 5
+          tool_name: IdentityAction.name(),
+          action_module: IdentityAction,
+          context: %{test_pid: self(), attempts: attempts, hold?: true},
+          timeout_ms: 100
         })
 
       state = DirectiveSupport.state_with_supervisor(supervisor)
@@ -567,6 +706,39 @@ defmodule Jido.AI.Directive.ExecRuntimeTest do
       signal = DirectiveSupport.assert_signal_cast("ai.tool.result")
       assert {:error, %{type: :timeout, retryable?: true}, []} = signal.data.result
       assert signal.data.metadata.operation == :tool_execute
+      assert_received {:action_worker, worker}
+      refute Process.alive?(worker)
+      assert Agent.get(attempts, & &1) == 1
+    end
+
+    test "an explicit native directive timeout also bounds blocked validation" do
+      supervisor = DirectiveSupport.start_task_supervisor!()
+      on_exit(fn -> DirectiveSupport.stop_task_supervisor(supervisor) end)
+      attempts = start_supervised!({Agent, fn -> 0 end})
+
+      directive =
+        ToolExec.new!(%{
+          id: "blocked-validation",
+          tool_name: IdentityAction.name(),
+          action_module: IdentityAction,
+          arguments: %{observer: self() |> :erlang.pid_to_list() |> List.to_string()},
+          context: %{test_pid: self(), attempts: attempts},
+          timeout_ms: 100
+        })
+
+      state = DirectiveSupport.state_with_supervisor(supervisor)
+      assert {:async, nil, ^state} = DirectiveExec.exec(directive, nil, state)
+      assert_receive {:directive_validation, worker}, 1_000
+
+      try do
+        assert %{data: %{result: {:error, %{type: :timeout}, []}}} =
+                 DirectiveSupport.assert_signal_cast("ai.tool.result")
+
+        refute Process.alive?(worker)
+        assert Agent.get(attempts, & &1) == 0
+      after
+        send(worker, :release)
+      end
     end
 
     test "retries retryable errors and succeeds on a later attempt" do
@@ -585,7 +757,7 @@ defmodule Jido.AI.Directive.ExecRuntimeTest do
         if attempt == 1 do
           {:error, %{type: :timeout, message: "timeout", retryable?: true, details: %{}}, []}
         else
-          {:ok, %{attempt: attempt}}
+          {:ok, %{attempt: attempt}, []}
         end
       end)
 
@@ -676,7 +848,7 @@ defmodule Jido.AI.Directive.ExecRuntimeTest do
       end)
 
       Mimic.stub(Jido.AI.Turn, :execute_module, fn _module, _params, _context, _opts ->
-        {:ok, %{value: :ok}}
+        {:ok, %{value: :ok}, []}
       end)
 
       directive =

@@ -4,7 +4,7 @@ defmodule Jido.AI.Reasoning.ReAct.State do
   """
 
   alias Jido.AI.Reasoning.ReAct.{PendingToolCall, ToolSelection}
-  alias Jido.AI.ToolRegistry
+  alias Jido.AI.{ToolAdapter, ToolRegistry}
   alias Jido.AI.Context, as: AIContext
 
   @status_values [:running, :awaiting_tools, :completed, :failed, :cancelled]
@@ -25,6 +25,7 @@ defmodule Jido.AI.Reasoning.ReAct.State do
               active_tools: Zoi.map() |> Zoi.nullish(),
               active_tool_selection: Zoi.map() |> Zoi.nullish(),
               pending_tool_calls: Zoi.list(PendingToolCall.schema()) |> Zoi.default([]),
+              unresolved_single_attempt_round?: Zoi.boolean() |> Zoi.default(false),
               pending_native_output: Zoi.map() |> Zoi.nullish(),
               usage: Zoi.map() |> Zoi.default(%{}),
               output: Zoi.map() |> Zoi.default(%{}),
@@ -118,6 +119,8 @@ defmodule Jido.AI.Reasoning.ReAct.State do
         active_tools: Map.get(map, :active_tools, Map.get(map, "active_tools")),
         active_tool_selection: Map.get(map, :active_tool_selection, Map.get(map, "active_tool_selection")),
         pending_tool_calls: restore_pending(Map.get(map, :pending_tool_calls, Map.get(map, "pending_tool_calls", []))),
+        unresolved_single_attempt_round?:
+          Map.get(map, :unresolved_single_attempt_round?, Map.get(map, "unresolved_single_attempt_round?", false)),
         pending_native_output: Map.get(map, :pending_native_output, Map.get(map, "pending_native_output")),
         usage: Map.get(map, :usage, Map.get(map, "usage", %{})) || %{},
         output: Map.get(map, :output, Map.get(map, "output", %{})) || %{},
@@ -170,6 +173,29 @@ defmodule Jido.AI.Reasoning.ReAct.State do
       seq: state.seq
     }
     |> Map.merge(checkpoint_tools(state))
+    |> put_protected_round_marker(state)
+  end
+
+  defp put_protected_round_marker(checkpoint, %{unresolved_single_attempt_round?: true}),
+    do: Map.put(checkpoint, :unresolved_single_attempt_round?, true)
+
+  defp put_protected_round_marker(checkpoint, _state), do: checkpoint
+
+  @doc false
+  def ensure_replay_safe(%__MODULE__{} = state, config) do
+    if state.unresolved_single_attempt_round? or protected_calls?(state, config, state.pending_tool_calls),
+      do: {:error, :single_attempt_reconciliation_required},
+      else: :ok
+  end
+
+  @doc false
+  def protected_calls?(%__MODULE__{} = state, config, calls) do
+    tools = state.active_tools || config.tools
+
+    Enum.any?(calls, fn call ->
+      name = Map.get(call, :name, Map.get(call, "name"))
+      ToolAdapter.single_attempt?(Map.get(tools, name))
+    end)
   end
 
   defp checkpoint_tools(%{active_tool_selection: %{} = selection}), do: %{active_tool_selection: selection}

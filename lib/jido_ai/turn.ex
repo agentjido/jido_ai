@@ -12,14 +12,20 @@ defmodule Jido.AI.Turn do
   - Optional executed tool results
   """
 
-  alias Jido.AI.{Effects, Error, Observe, ToolAdapter, ToolRegistry, Usage}
+  alias Jido.AI.{Effects, Error, Observe, ToolAdapter, ToolInvocation, ToolRegistry, Usage}
   alias Jido.Action.Error.TimeoutError
-  alias Jido.Action.Tool, as: ActionTool
   alias ReqLLM.Context
   alias ReqLLM.Message.ContentPart
   alias ReqLLM.ToolResult
 
   require Logger
+
+  @behaviour Jido.Exec.ContextPropagator
+  @validation_guard_key {__MODULE__, :validation_guard}
+  @validation_cancel_check_ms 50
+  @validating 0
+  @handed_off 1
+  @expired 2
 
   @type response_type :: :tool_calls | :final_answer
   @type tools_map :: ToolRegistry.t()
@@ -27,13 +33,16 @@ defmodule Jido.AI.Turn do
           timeout: pos_integer() | nil,
           tools: ToolRegistry.input(),
           telemetry_metadata: map(),
+          catalog_tool_timeout_cap_ms: pos_integer() | nil,
           max_retries: non_neg_integer(),
           log_level: Logger.level()
         ]
   @type execute_result :: {:ok, term(), [term()]} | {:error, term(), [term()]}
-  @type run_opts :: [timeout: pos_integer() | nil, tools: ToolRegistry.input()]
-
-  @default_timeout 30_000
+  @type run_opts :: [
+          timeout: pos_integer() | nil,
+          tools: ToolRegistry.input(),
+          catalog_tool_timeout_cap_ms: pos_integer() | nil
+        ]
 
   @type tool_result_content :: String.t() | [ContentPart.t()]
 
@@ -256,10 +265,85 @@ defmodule Jido.AI.Turn do
     execute_named({:ok, tool}, name, params, context, opts)
   end
 
+  @doc false
+  def guard_validation(supervisor, timeout, execute, active? \\ fn -> true end) do
+    phase = :atomics.new(1, [])
+    deadline = System.monotonic_time(:millisecond) + timeout
+    propagators = Jido.Exec.Propagation.context_propagators()
+
+    task =
+      Task.Supervisor.async_nolink(supervisor, fn ->
+        Process.put(@validation_guard_key, {phase, deadline, active?})
+        execute.(context_propagators: propagators ++ [__MODULE__])
+      end)
+
+    case await_validation(task, phase, deadline, active?) do
+      {:exit, _} = result ->
+        if :atomics.get(phase, 1) == @expired, do: nil, else: result
+
+      result ->
+        result
+    end
+  end
+
+  # A blocked validator cannot observe cancellation itself. Check only while
+  # validation owns the task. The atomic handoff protects a concurrent dispatch.
+  defp await_validation(task, phase, deadline, active?) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    cond do
+      :atomics.get(phase, 1) == @handed_off ->
+        Task.yield(task, :infinity)
+
+      remaining <= 0 or not active?.() ->
+        finish_validation_guard(task, phase)
+
+      true ->
+        Task.yield(task, min(remaining, @validation_cancel_check_ms)) ||
+          await_validation(task, phase, deadline, active?)
+    end
+  end
+
+  defp finish_validation_guard(task, phase) do
+    case :atomics.compare_exchange(phase, 1, @validating, @expired) do
+      :ok -> Task.shutdown(task, :brutal_kill)
+      @handed_off -> Task.yield(task, :infinity)
+      @expired -> nil
+    end
+  end
+
+  @doc false
+  @impl true
+  def capture do
+    # Exec captures context after compiled validation and before it starts a
+    # callback task. Once handed off, only Exec may time out and reap that task.
+    with {phase, deadline, active?} <- Process.delete(@validation_guard_key) do
+      cond do
+        System.monotonic_time(:millisecond) >= deadline ->
+          :atomics.put(phase, 1, @expired)
+          Process.exit(self(), :kill)
+
+        not active?.() or :atomics.compare_exchange(phase, 1, @validating, @handed_off) == @expired ->
+          Process.exit(self(), :kill)
+
+        true ->
+          :ok
+      end
+    end
+
+    nil
+  end
+
+  @doc false
+  @impl true
+  def attach(_), do: nil
+
+  @doc false
+  @impl true
+  def detach(_), do: :ok
+
   defp execute_named(lookup, tool_name, params, context, opts) do
     context = normalize_context(context)
-    timeout = Keyword.get(opts, :timeout, @default_timeout)
-    exec_opts = Keyword.drop(opts, [:timeout, :telemetry_metadata, :tools])
     telemetry_context = telemetry_context(context, opts)
     start_time = System.monotonic_time()
 
@@ -268,7 +352,7 @@ defmodule Jido.AI.Turn do
     result =
       case lookup do
         {:ok, tool} ->
-          execute_internal(tool, tool_name, params, context, timeout, exec_opts)
+          execute_internal(tool, tool_name, params, context, opts)
 
         :error ->
           {:error, Error.error_envelope(:not_found, "Tool not found: #{tool_name}", %{tool_name: tool_name}), []}
@@ -282,9 +366,7 @@ defmodule Jido.AI.Turn do
   Normalizes parameters from LLM format to schema-compliant format.
   """
   @spec normalize_params(map(), keyword() | struct()) :: map()
-  def normalize_params(params, schema) when is_map(params) do
-    ActionTool.convert_params_using_schema(params, schema)
-  end
+  defdelegate normalize_params(params, schema), to: ToolInvocation
 
   @doc """
   Extracts text content from an LLM response or content value.
@@ -379,7 +461,8 @@ defmodule Jido.AI.Turn do
   def run_tool_calls(tool_calls, context, opts \\ []) when is_list(tool_calls) do
     with {:ok, tools} <- resolve_tools(context, opts) do
       timeout = normalize_timeout(Keyword.get(opts, :timeout))
-      {:ok, Enum.map(tool_calls, &run_single_tool(&1, context, tools, timeout))}
+      exec_opts = opts |> Keyword.take([:catalog_tool_timeout_cap_ms]) |> maybe_add_timeout(timeout)
+      {:ok, Enum.map(tool_calls, &run_single_tool(&1, context, tools, exec_opts))}
     end
   end
 
@@ -660,90 +743,109 @@ defmodule Jido.AI.Turn do
   defp normalize_metadata(%{} = metadata), do: metadata
   defp normalize_metadata(_), do: %{}
 
-  defp execute_internal(tool, tool_name, params, context, timeout, exec_opts) do
-    context = clear_tool_entry_id(context)
+  defp execute_internal(tool, tool_name, params, context, opts) do
+    with {:ok, instruction} <- ToolInvocation.prepare(tool, params, context, opts) do
+      catalog_module = if is_atom(tool), do: nil, else: instruction.action
 
-    with :ok <- validate_tool_arguments(tool, tool_name, params) do
-      module = ToolAdapter.action_module(tool)
-      normalized_params = normalize_params(params, module.schema())
-      {context, exec_opts} = prepare_tool_execution(tool, context, exec_opts)
-      execute_action(module, tool_name, normalized_params, context, timeout, exec_opts)
+      instruction
+      |> Jido.Exec.run()
+      |> normalize_execution_result(tool_name, catalog_module)
+      |> apply_effect_policy(instruction.context)
+      |> ToolInvocation.restrict_retries(ToolAdapter.single_attempt?(tool))
     end
   rescue
-    e ->
-      {:error, format_exception(tool_name, e, __STACKTRACE__), []}
+    error ->
+      reason =
+        if is_atom(tool),
+          do: format_exception(tool_name, error, __STACKTRACE__),
+          else: catalog_execution_error(tool_name)
+
+      {:error, reason, []}
   catch
     kind, reason ->
-      {:error, format_catch(tool_name, kind, reason), []}
+      error = if is_atom(tool), do: format_catch(tool_name, kind, reason), else: catalog_execution_error(tool_name)
+      {:error, error, []}
   end
 
   @doc false
-  def clear_tool_entry_id(context) when is_map(context) do
-    context
-    |> Map.drop([:tool_entry_id, "tool_entry_id"])
-    |> clear_nested_entry_id(:tool_context)
-    |> clear_nested_entry_id("tool_context")
-  end
-
-  defp clear_nested_entry_id(context, key) do
-    case Map.fetch(context, key) do
-      {:ok, tool_context} when is_map(tool_context) ->
-        Map.put(context, key, Map.drop(tool_context, [:tool_entry_id, "tool_entry_id"]))
-
-      _ ->
-        context
-    end
-  end
+  defdelegate clear_tool_entry_id(context), to: ToolInvocation
 
   @doc false
-  def invalid_tool_arguments(name) do
-    {:error, Error.error_envelope(:validation, "Invalid arguments for tool '#{name}'", %{tool_name: name}), []}
+  defdelegate invalid_tool_arguments(name), to: ToolInvocation
+
+  defp normalize_execution_result({:ok, output}, _name, _catalog_module), do: {:ok, output, []}
+
+  defp normalize_execution_result({:ok, output, effects}, _name, _catalog_module),
+    do: {:ok, output, List.wrap(effects)}
+
+  defp normalize_execution_result({:error, reason}, name, catalog_module),
+    do: normalize_execution_result({:error, reason, []}, name, catalog_module)
+
+  defp normalize_execution_result({:error, reason, effects}, name, catalog_module),
+    do: {:error, format_execution_error(name, reason, catalog_module), List.wrap(effects)}
+
+  defp format_execution_error(name, reason, nil), do: format_error(name, reason)
+
+  defp format_execution_error(name, %Jido.Action.Error.InvalidInputError{}, _catalog_module) do
+    {:error, error, []} = invalid_tool_arguments(name)
+    error
   end
 
-  defp validate_tool_arguments(module, _name, _params) when is_atom(module), do: :ok
-
-  defp validate_tool_arguments(tool, name, params) when is_map(params) and not is_struct(params) do
-    case ReqLLM.Schema.validate(params, ToolAdapter.parameter_schema(tool)) do
-      {:ok, _} -> :ok
-      {:error, _} -> invalid_tool_arguments(name)
-    end
+  defp format_execution_error(tool_name, %TimeoutError{} = reason, _catalog_module) do
+    timeout_ms = reason.timeout || timeout_from_details(reason.details)
+    Error.error_envelope(:timeout, "Tool execution timed out", %{tool_name: tool_name, timeout_ms: timeout_ms}, true)
   end
 
-  defp validate_tool_arguments(_tool, name, _params), do: invalid_tool_arguments(name)
-
-  defp prepare_tool_execution(module, context, opts) when is_atom(module), do: {context, opts}
-
-  defp prepare_tool_execution(tool, context, opts) do
-    # Exec can log the entire context at debug level. Keep structured spans,
-    # but suppress raw diagnostic logging for calls carrying catalog identity.
-    opts = opts |> Keyword.put_new(:max_retries, 0) |> Keyword.put(:log_level, :warning)
-    {Map.put(context, :tool_entry_id, ToolAdapter.entry_id(tool)), opts}
+  defp format_execution_error(
+         name,
+         %Jido.Action.Error.ExecutionFailureError{details: %{compensated: compensated, original_error: original}},
+         module
+       )
+       when is_boolean(compensated) do
+    error = format_execution_error(name, original, module)
+    %{error | details: Map.put(error.details, :compensated, compensated)}
   end
 
-  defp execute_action(module, tool_name, normalized_params, context, timeout, exec_opts) do
-    # Inject log_level from global Jido observability config if the caller did not
-    # specify one explicitly. Without this, Jido.Exec.run defaults to :info, causing
-    # :notice-level "Executing ..." log lines on every tool call.
-    exec_opts_with_log = Keyword.put_new(exec_opts, :log_level, Jido.Observe.Config.action_log_level())
-    run_opts = timeout_opts(timeout) ++ exec_opts_with_log
-
-    result =
-      case Jido.Exec.run(module, normalized_params, context, run_opts) do
-        {:ok, output} ->
-          {:ok, output, []}
-
-        {:ok, output, effects} ->
-          {:ok, output, List.wrap(effects)}
-
-        {:error, reason} ->
-          {:error, format_error(tool_name, reason), []}
-
-        {:error, reason, effects} ->
-          {:error, format_error(tool_name, reason), List.wrap(effects)}
-      end
-
-    apply_effect_policy(result, context)
+  defp format_execution_error(
+         name,
+         %Jido.Action.Error.ExecutionFailureError{details: %{original_exception: _}} = error,
+         _catalog_module
+       ) do
+    catalog_execution_error(name, Jido.Action.Error.retryable?(error))
   end
+
+  defp format_execution_error(
+         name,
+         %Jido.Action.Error.ExecutionFailureError{details: %{action: module, reason: _}} = error,
+         module
+       ) do
+    catalog_execution_error(name, Jido.Action.Error.retryable?(error))
+  end
+
+  defp format_execution_error(name, %Jido.Action.Error.InternalError{} = error, _catalog_module),
+    do: catalog_execution_error(name, Jido.Action.Error.retryable?(error))
+
+  # Exec embeds the malformed return value in this diagnostic. It can
+  # contain the entire context. Keep the retry decision independent of text.
+  defp format_execution_error(
+         name,
+         %Jido.Action.Error.ExecutionFailureError{message: "Unexpected return shape: " <> _} = error,
+         _catalog_module
+       ),
+       do: catalog_execution_error(name, Jido.Action.Error.retryable?(error))
+
+  defp format_execution_error(name, %Jido.Action.Error.ExecutionFailureError{} = error, _catalog_module),
+    do: format_error(name, error)
+
+  # An action can return an exception directly, without an Exec wrapper.
+  # Neither Exception.message/1 nor the struct fields are safe to publish.
+  defp format_execution_error(name, error, _catalog_module) when is_exception(error),
+    do: catalog_execution_error(name)
+
+  defp format_execution_error(name, reason, _catalog_module), do: format_error(name, reason)
+
+  defp catalog_execution_error(name, retryable? \\ false),
+    do: Error.error_envelope(:execution_error, "Tool execution failed", %{tool_name: name}, retryable?)
 
   defp format_error(tool_name, %TimeoutError{} = reason) do
     timeout_ms = reason.timeout || timeout_from_details(reason.details)
@@ -905,9 +1007,6 @@ defmodule Jido.AI.Turn do
     %{duration_ms: System.convert_time_unit(duration_native, :native, :millisecond), duration: duration_native}
   end
 
-  defp timeout_opts(timeout) when is_integer(timeout) and timeout > 0, do: [timeout: timeout]
-  defp timeout_opts(_), do: []
-
   defp normalize_context(context) when is_map(context), do: context
   defp normalize_context(_), do: %{}
 
@@ -923,7 +1022,7 @@ defmodule Jido.AI.Turn do
   defp tool_call_telemetry_metadata(""), do: nil
   defp tool_call_telemetry_metadata(call_id), do: %{call_id: call_id, tool_call_id: call_id}
 
-  defp run_single_tool(tool_call, context, tools, timeout) do
+  defp run_single_tool(tool_call, context, tools, opts) do
     call = normalize_tool_call(tool_call)
     call_id = call.id
     context = normalize_context(context)
@@ -931,10 +1030,7 @@ defmodule Jido.AI.Turn do
     tool_name = call.name
     lookup = ToolRegistry.fetch(tools, tool_name)
 
-    exec_opts =
-      []
-      |> maybe_add_timeout(timeout)
-      |> maybe_put_keyword(:telemetry_metadata, tool_call_telemetry_metadata(call_id))
+    exec_opts = maybe_put_keyword(opts, :telemetry_metadata, tool_call_telemetry_metadata(call_id))
 
     raw_result =
       case {tool_name, lookup, Map.get(call, :invalid_arguments?)} do
