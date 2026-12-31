@@ -1,55 +1,69 @@
 name: CI
-
 on:
   pull_request:
   merge_group:
   push:
-    branches:
-      - main
+    branches: ['**']
 
+permissions: {}
+env:
+  HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
-permissions:
-  actions: read
-  contents: read
-
 jobs:
-  route:
-    name: Select CI
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.triggering_actor == github.actor
+  wake:
+    name: Wake
+    permissions:
+      statuses: read
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     outputs:
-      native: ${{ steps.check.outputs.native }}
+      route: ${{ steps.route.outputs.route }}
     steps:
-      - id: check
-        name: Check the managed workflow at this commit
+      - id: route
+        name: Select a runner before starting work
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          api="repos/$GITHUB_REPOSITORY"
-          file=sprite-kiln.yml
-          # Disconnect removes the file. Other actors and events always use hosted CI.
-          workflows=$(gh api "$api/contents/.github/workflows?ref=$GITHUB_SHA")
-          jq -e --arg file "$file" 'any(.[]; .name == $file and .type == "file")' <<<"$workflows" >/dev/null || exit 0
-          state=$(gh api "$api/actions/workflows/$file" --jq .state)
-          [[ $state == active ]] || exit 0
-          workflow=$(gh api -H 'Accept: application/vnd.github.raw+json' "$api/contents/.github/workflows/$file?ref=$GITHUB_SHA")
-          gate="    if: github.ref == 'refs/heads/main' && github.actor_id == '$GITHUB_ACTOR_ID' && github.triggering_actor == github.actor"
-          grep -Fxq "$gate" <<<"$workflow" || exit 0
-          echo "native=true" >> "$GITHUB_OUTPUT"
-          printf 'Kiln runs the checks for [this commit](%s/%s/commit/%s). See [Sprite Kiln](%s/%s/actions/workflows/sprite-kiln.yml) for the result.\n' \
-            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" >> "$GITHUB_STEP_SUMMARY"
+          route=hosted
+          key="$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT ready $GITHUB_SHA"
+          target="https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          for i in {1..16}; do
+            state=$(timeout 5s gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/statuses?per_page=100" |
+              jq -r --arg key "$key" --arg target "$target" '
+                [.[] | select(.creator.id == 84222 and .context == "kiln/ai/ready" and
+                  .description == $key and .target_url == $target)][0].state // "wait"') || state=wait
+            if [[ "$state" == success ]]; then route=kiln; break; fi
+            sleep 2
+          done
+          echo "route=$route" >> "$GITHUB_OUTPUT"
+  kiln:
+    name: Kiln
+    needs: wake
+    if: needs.wake.outputs.route == 'kiln' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    uses: agentjido/github-actions/.github/workflows/kiln-elixir.yml@d98183b777e3b66796708d720ac240b938c76d6a
+
+  sandbox:
+    name: Sandbox
+    needs: wake
+    if: needs.wake.outputs.route == 'kiln' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
+    permissions:
+      contents: read
+    uses: agentjido/github-actions/.github/workflows/kiln-elixir-sandbox.yml@d98183b777e3b66796708d720ac240b938c76d6a
 
   ci:
     name: CI
-    needs: route
-    if: "!cancelled() && needs.route.outputs.native != 'true'"
-    uses: agentjido/github-actions/.github/workflows/jido-ci.yml@fa16d77ff51210b52c1c283e96875eb9d5ca668c # v5
-    secrets: inherit
+    needs: wake
+    if: "!cancelled() && needs.wake.outputs.route != 'kiln'"
+    permissions:
+      contents: read
+      actions: read
+    uses: agentjido/github-actions/.github/workflows/jido-ci.yml@fa16d77ff51210b52c1c283e96875eb9d5ca668c
     with:
       quality_otp_version: "29"
       quality_elixir_version: "1.20"
@@ -57,3 +71,41 @@ jobs:
       credo_command: mix credo --min-priority high --all
       docs_command: mix docs -f html -f markdown
       test_command: mix test
+
+  summary:
+    name: Summary
+    permissions:
+      statuses: read
+    if: always()
+    needs: [wake, kiln, sandbox, ci]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Require one successful route and verified cleanup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROUTE: ${{ needs.wake.outputs.route }}
+          MANAGED: ${{ needs.kiln.result }}
+          SANDBOX: ${{ needs.sandbox.result }}
+          HOSTED: ${{ needs.ci.result }}
+        run: |
+          if [[ "$ROUTE" != kiln ]]; then
+            [[ "$HOSTED" == success && "$MANAGED" == skipped && "$SANDBOX" == skipped ]] || exit 1
+            echo 'Hosted CI passed' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          [[ "$HOSTED" == skipped ]] || exit 1
+          key="$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT cleanup $GITHUB_SHA"
+          target="https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          for i in {1..40}; do
+            state=$(timeout 5s gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/statuses?per_page=100" |
+              jq -r --arg key "$key" --arg target "$target" '
+                [.[] | select(.creator.id == 84222 and .context == "kiln/ai/cleanup" and
+                  .description == $key and .target_url == $target)][0].state // "wait"') || state=wait
+            case "$state" in
+              success) [[ "$MANAGED/$SANDBOX" == success/skipped || "$MANAGED/$SANDBOX" == skipped/success ]] || exit 1; echo 'All six Kiln jobs passed and all runners and forks were removed.' >> "$GITHUB_STEP_SUMMARY"; exit 0 ;;
+              failure) exit 1 ;;
+            esac
+            sleep 3
+          done
+          exit 1
