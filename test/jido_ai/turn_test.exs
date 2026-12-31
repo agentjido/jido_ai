@@ -55,6 +55,35 @@ defmodule Jido.AI.TurnTest do
     end
   end
 
+  defmodule ExecOptionProbe do
+    use Jido.Action, name: "exec_option_probe", description: "Reports Exec routing and context", schema: []
+
+    def run(_params, context) do
+      {:ok,
+       %{
+         budget: context.__jido_deadline_ms__ - System.monotonic_time(:millisecond),
+         instance?: self() in Task.Supervisor.children(context.supervisor),
+         marker: Process.get(__MODULE__)
+       }}
+    end
+  end
+
+  defmodule ProbePropagator do
+    @behaviour Jido.Exec.ContextPropagator
+
+    @impl true
+    def capture, do: Process.get(ExecOptionProbe)
+
+    @impl true
+    def attach(marker), do: Process.put(ExecOptionProbe, marker)
+
+    @impl true
+    def detach(previous) do
+      Process.put(ExecOptionProbe, previous)
+      :ok
+    end
+  end
+
   defmodule NestedInvocation do
     use Jido.Action,
       name: "nested_invocation",
@@ -651,6 +680,58 @@ defmodule Jido.AI.TurnTest do
   end
 
   describe "tool execution telemetry" do
+    test "native instructions retain instance routing, propagation, and Exec timeout and telemetry options" do
+      supervisor = start_supervised!({Task.Supervisor, name: ExecOptionInstance.TaskSupervisor})
+      context = %{supervisor: supervisor}
+      caller = self()
+      event = [:jido, :action, :start]
+      handler = {__MODULE__, make_ref()}
+
+      :ok =
+        :telemetry.attach(
+          handler,
+          event,
+          fn _, _, metadata, pid ->
+            if metadata.action == ExecOptionProbe, do: send(pid, :exec_action_started)
+          end,
+          caller
+        )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+      Process.put(ExecOptionProbe, :instance_context)
+
+      Mimic.copy(Jido.Exec)
+
+      Mimic.stub(Jido.Exec, :run, fn %Jido.Instruction{opts: exec_opts} = instruction ->
+        send(caller, {:instruction_timeout, Keyword.fetch(exec_opts, :timeout)})
+        Mimic.call_original(Jido.Exec, :run, [instruction])
+      end)
+
+      opts = [
+        jido: ExecOptionInstance,
+        context_propagators: [ProbePropagator],
+        context_propagator_failure_mode: :strict,
+        catalog_tool_timeout_cap_ms: 100
+      ]
+
+      assert {:ok, %{instance?: true, marker: :instance_context, budget: budget}, []} =
+               Turn.execute_module(ExecOptionProbe, %{}, context, opts)
+
+      assert budget in 29_000..30_000
+      assert_received {:instruction_timeout, {:ok, 30_000}}
+      assert_received :exec_action_started
+
+      for {timeout, expected} <- [{nil, :error}, {0, :error}, {:invalid, :error}, {2_000, {:ok, 2_000}}] do
+        opts = [timeout: timeout, telemetry: :silent, tools: ExecOptionProbe] ++ opts
+
+        assert {:ok, %{instance?: true, marker: :instance_context}, []} =
+                 Turn.execute(ExecOptionProbe.name(), %{}, context, opts)
+
+        assert_received {:instruction_timeout, ^expected}
+        refute_received :exec_action_started
+      end
+    end
+
     test "execute_module emits duration_ms measurement on stop events" do
       test_pid = self()
       handler_id = "turn-stop-#{System.unique_integer([:positive])}"
@@ -904,15 +985,19 @@ defmodule Jido.AI.TurnTest do
     end
 
     test "explicit log_level opt takes precedence over global config" do
-      original = Application.get_env(:jido, :telemetry, [])
-      on_exit(fn -> Application.put_env(:jido, :telemetry, original) end)
+      Mimic.copy(Jido.Observe.Config)
+      Mimic.stub(Jido.Observe.Config, :action_log_level, fn -> :debug end)
 
-      # Set global config to :debug (would normally produce logs)
-      Application.put_env(:jido, :telemetry, Keyword.put(original, :log_level, :debug))
+      baseline =
+        capture_log([level: :debug], fn ->
+          assert {:ok, _, []} = Turn.execute_module(Calculator, %{operation: "add", a: 1, b: 1}, %{})
+        end)
+
+      assert baseline =~ "Starting execution of #{inspect(Calculator)}"
 
       # Explicit :warning in opts should win
       log =
-        capture_log(fn ->
+        capture_log([level: :debug], fn ->
           assert {:ok, _result, _effects} =
                    Turn.execute_module(
                      Calculator,
@@ -922,7 +1007,7 @@ defmodule Jido.AI.TurnTest do
                    )
         end)
 
-      refute log =~ "Executing"
+      refute log =~ "Starting execution of #{inspect(Calculator)}"
     end
   end
 

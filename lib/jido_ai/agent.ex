@@ -29,11 +29,12 @@ defmodule Jido.AI.Agent do
   - `:max_tokens` - Maximum tokens per LLM response (default: `4096`)
   - `:streaming` - Whether to stream LLM responses (default: `true`)
   - `:request_policy` - Request concurrency policy (default: `:reject`)
-  - `:tool_timeout_ms` - Per-attempt tool execution timeout in ms (default: 15_000)
+  - `:tool_timeout_ms` - Default per-attempt tool execution timeout in ms (default: 15_000)
+  - `:catalog_tool_timeout_cap_ms` - Optional host ceiling on catalog tool attempts in ms (default: nil)
   - `:tool_max_retries` - Number of retries for tool failures (default: 1)
   - `:tool_retry_backoff_ms` - Retry backoff in ms (default: 200)
   - `:stream_timeout_ms` - Stream consumer timeout in ms (default: auto-derived
-    from tool_timeout_ms + 60s). How long to wait for events between coordinator
+    from tool execution budgets). How long to wait for events between coordinator
     updates. Increase for agents with slow LLM responses or long tool executions.
     `:stream_receive_timeout_ms` is accepted as a compatibility alias.
   - `:tool_heartbeat_ms` - Tool-execution keepalive interval in ms (default: 0 =
@@ -360,6 +361,10 @@ defmodule Jido.AI.Agent do
     streaming = Keyword.get(opts, :streaming, true)
     request_policy = Keyword.get(opts, :request_policy, :reject)
     tool_timeout_ms = Keyword.get(opts, :tool_timeout_ms, 15_000)
+
+    catalog_tool_timeout_cap_ms =
+      opts |> Keyword.get(:catalog_tool_timeout_cap_ms) |> Jido.AI.ToolInvocation.catalog_timeout_cap!()
+
     tool_max_retries = Keyword.get(opts, :tool_max_retries, 1)
     tool_retry_backoff_ms = Keyword.get(opts, :tool_retry_backoff_ms, 200)
     stream_timeout_ms = Keyword.get(opts, :stream_timeout_ms, Keyword.get(opts, :stream_receive_timeout_ms, 0))
@@ -446,6 +451,7 @@ defmodule Jido.AI.Agent do
         max_tokens: max_tokens,
         request_policy: request_policy,
         tool_timeout_ms: tool_timeout_ms,
+        catalog_tool_timeout_cap_ms: catalog_tool_timeout_cap_ms,
         tool_max_retries: tool_max_retries,
         tool_retry_backoff_ms: tool_retry_backoff_ms,
         stream_timeout_ms: stream_timeout_ms,

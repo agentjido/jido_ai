@@ -46,7 +46,7 @@ defmodule Jido.AI.Actions.ToolCalling.ExecuteTool do
           |> Zoi.optional()
       })
 
-  alias Jido.AI.Turn
+  alias Jido.AI.{ToolAdapter, ToolRegistry, Turn}
 
   @doc """
   Executes the tool by name.
@@ -56,7 +56,8 @@ defmodule Jido.AI.Actions.ToolCalling.ExecuteTool do
     context = normalize_context(context)
     tool_name = params[:tool_name]
     tool_params = params[:params] || %{}
-    timeout = params[:timeout] || 30_000
+    timeout = params[:timeout]
+    timeout = if is_integer(timeout) and timeout > 0, do: timeout, else: 30_000
 
     with :ok <- validate_tool_name(tool_name),
          :ok <- validate_tool_params(tool_params),
@@ -81,26 +82,39 @@ defmodule Jido.AI.Actions.ToolCalling.ExecuteTool do
   defp validate_tool_params(_), do: {:error, :invalid_params_format}
 
   defp execute_tool(tool_name, params, timeout, context) do
-    tool_call = %{id: "direct_tool_exec", name: tool_name, arguments: params}
-    tools = resolve_tools_input(context)
+    with {:ok, tools} <- ToolRegistry.new(resolve_tools_input(context)) do
+      call_id = "direct_tool_exec"
+      context = Map.put(context, :tool_call_id, call_id)
+      opts = [timeout: timeout, telemetry_metadata: %{call_id: call_id, tool_call_id: call_id}]
 
-    case Turn.run_tool_calls([tool_call], context, timeout: timeout, tools: tools) do
-      {:ok, [%{raw_result: {:ok, result, _effects}}]} ->
-        {:ok, format_result(result)}
+      case ToolRegistry.fetch(tools, tool_name) do
+        {:ok, tool} ->
+          result =
+            if is_struct(params) and ToolAdapter.entry_id(tool) do
+              Turn.invalid_tool_arguments(tool_name)
+            else
+              Turn.execute_tool(tool_name, tool, params, context, opts)
+            end
 
-      {:ok, [%{content: content, raw_result: {:error, _reason, _effects}}]} when is_binary(content) ->
-        {:error, content}
+          format_execution_result(result, ToolAdapter.single_attempt?(tool))
 
-      {:ok, [_]} ->
-        {:error, "Tool execution failed"}
-
-      {:ok, []} ->
-        {:error, "Tool execution failed"}
-
-      {:error, _reason} = error ->
-        error
+        :error ->
+          tool_name
+          |> Turn.execute(params, context, opts)
+          |> format_execution_result(false)
+      end
     end
   end
+
+  defp format_execution_result({:ok, result, _effects}, _single_attempt?), do: {:ok, format_result(result)}
+
+  defp format_execution_result({:error, reason, _effects}, true) do
+    # Exec's ExecutionFailureError uses details.retry on both supported
+    # pins. The AI envelope's retryable? flag alone does not stop Exec.
+    {:error, Jido.Action.Error.execution_error(reason.message, %{retry: false, tool_error: reason})}
+  end
+
+  defp format_execution_result({:error, _, _} = result, false), do: {:error, Turn.format_tool_result_content(result)}
 
   defp resolve_tools_input(context) do
     first_present([

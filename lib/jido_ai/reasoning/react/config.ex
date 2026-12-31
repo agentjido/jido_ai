@@ -5,12 +5,13 @@ defmodule Jido.AI.Reasoning.ReAct.Config do
 
   alias Jido.AI.Output
   alias Jido.AI.Reasoning.ReAct.RequestTransformer
-  alias Jido.AI.ToolRegistry
+  alias Jido.AI.{ToolInvocation, ToolRegistry}
   require Logger
 
   @default_model :fast
   @default_max_iterations 10
   @default_max_tokens 4_096
+  @tool_attempt_grace_ms 50
   @legacy_insecure_token_secret "jido_ai_react_default_secret_change_me"
   @ephemeral_secret_key {:jido_ai, __MODULE__, :ephemeral_token_secret}
   @ephemeral_secret_warned_key {:jido_ai, __MODULE__, :ephemeral_token_secret_warned}
@@ -29,6 +30,7 @@ defmodule Jido.AI.Reasoning.ReAct.Config do
 
   @tool_exec_schema Zoi.object(%{
                       timeout_ms: Zoi.integer() |> Zoi.default(15_000),
+                      catalog_tool_timeout_cap_ms: Zoi.integer() |> Zoi.min(1) |> Zoi.nullish(),
                       max_retries: Zoi.integer() |> Zoi.default(1),
                       retry_backoff_ms: Zoi.integer() |> Zoi.default(200),
                       concurrency: Zoi.integer() |> Zoi.default(4)
@@ -118,6 +120,8 @@ defmodule Jido.AI.Reasoning.ReAct.Config do
 
     tool_exec = %{
       timeout_ms: normalize_pos_integer(get_opt(opts_map, :tool_timeout_ms, 15_000), 15_000),
+      catalog_tool_timeout_cap_ms:
+        opts_map |> get_opt(:catalog_tool_timeout_cap_ms, nil) |> ToolInvocation.catalog_timeout_cap!(),
       max_retries: normalize_non_neg_integer(get_opt(opts_map, :tool_max_retries, 1), 1),
       retry_backoff_ms: normalize_non_neg_integer(get_opt(opts_map, :tool_retry_backoff_ms, 200), 200),
       concurrency: normalize_pos_integer(get_opt(opts_map, :tool_concurrency, 4), 4)
@@ -169,7 +173,7 @@ defmodule Jido.AI.Reasoning.ReAct.Config do
     }
 
     case Zoi.parse(@schema, attrs) do
-      {:ok, config} -> config
+      {:ok, config} -> validate_tool_timers!(config)
       {:error, errors} -> raise ArgumentError, "invalid ReAct config: #{inspect(errors)}"
     end
   end
@@ -198,7 +202,8 @@ defmodule Jido.AI.Reasoning.ReAct.Config do
 
     parts =
       if ToolRegistry.catalog_tools?(config.tools),
-        do: parts ++ [ToolRegistry.fingerprint(config.tools)],
+        do:
+          parts ++ [ToolRegistry.fingerprint(config.tools), to_string(config.tool_exec[:catalog_tool_timeout_cap_ms])],
         else: parts
 
     parts = if config.restrict_tools?, do: parts ++ ["restricted"], else: parts
@@ -217,8 +222,8 @@ defmodule Jido.AI.Reasoning.ReAct.Config do
   Returns the effective runtime event-stream idle timeout.
 
   When `stream_timeout_ms` is 0 (default), auto-derives from
-  `tool_exec.timeout_ms + 60_000` to ensure the stream consumer
-  outlives the longest possible tool execution plus LLM response time.
+  the native tool timeout plus 60 seconds. With catalog tools, the
+  calculation also accounts for the longest tool budget including retries.
 
   Expiry emits `:request_failed` with `error: :stream_timeout` and closes
   the active runtime. This timeout is separate from ReqLLM's HTTP
@@ -226,10 +231,57 @@ defmodule Jido.AI.Reasoning.ReAct.Config do
   """
   @spec stream_timeout(t()) :: pos_integer()
   def stream_timeout(%__MODULE__{} = config) do
-    case config.stream_timeout_ms do
-      0 -> config.tool_exec.timeout_ms + 60_000
-      ms -> ms
-    end
+    ms = if config.stream_timeout_ms == 0, do: automatic_stream_timeout(config), else: config.stream_timeout_ms
+    ToolInvocation.validate_timer!(ms, :stream_timeout_ms)
+  end
+
+  defp automatic_stream_timeout(%__MODULE__{tools: tools, tool_exec: tool_exec}) do
+    default = tool_exec.timeout_ms
+
+    budget =
+      if ToolRegistry.catalog_tools?(tools) do
+        Enum.reduce(tools, default, fn {_name, tool}, longest ->
+          max(longest, tool_budget_ms(tool_policy(tool, tool_exec)))
+        end)
+      else
+        default
+      end
+
+    max(default, budget) + 60_000
+  end
+
+  @doc false
+  def tool_policy(tool, tool_exec) do
+    ToolInvocation.policy(tool,
+      default_timeout_ms: tool_exec.timeout_ms,
+      catalog_tool_timeout_cap_ms: tool_exec[:catalog_tool_timeout_cap_ms],
+      max_retries: tool_exec.max_retries,
+      retry_backoff_ms: tool_exec.retry_backoff_ms
+    )
+  end
+
+  @doc false
+  def tool_budget_ms(policy) do
+    budget =
+      (policy.timeout_ms + @tool_attempt_grace_ms) * (policy.max_retries + 1) +
+        policy.retry_backoff_ms * policy.max_retries
+
+    ToolInvocation.validate_timer!(budget, :tool_task_budget_ms)
+  end
+
+  defp validate_tool_timers!(config) do
+    Enum.each(config.tools, fn {_name, tool} ->
+      policy = tool_policy(tool, config.tool_exec)
+      ToolInvocation.validate_timer!(policy.timeout_ms, :tool_timeout_ms)
+
+      if policy.max_retries > 0, do: ToolInvocation.validate_timer!(policy.retry_backoff_ms, :tool_retry_backoff_ms)
+
+      tool_budget_ms(policy)
+    end)
+
+    stream_timeout(config)
+    tool_heartbeat_ms(config)
+    config
   end
 
   @doc """
@@ -241,7 +293,9 @@ defmodule Jido.AI.Reasoning.ReAct.Config do
   out during a long-running tool call. `0` (default) disables heartbeats.
   """
   @spec tool_heartbeat_ms(t()) :: non_neg_integer()
-  def tool_heartbeat_ms(%__MODULE__{tool_heartbeat_ms: ms}) when is_integer(ms) and ms >= 0, do: ms
+  def tool_heartbeat_ms(%__MODULE__{tool_heartbeat_ms: ms}) when is_integer(ms) and ms >= 0,
+    do: ToolInvocation.validate_timer!(ms, :tool_heartbeat_ms)
+
   def tool_heartbeat_ms(%__MODULE__{}), do: 0
 
   @doc """
